@@ -1,19 +1,20 @@
 import { batch, createEffect, createMemo, createResource, createSignal, ErrorBoundary, lazy, on, onCleanup, onMount, Show, Suspense } from "solid-js";
 import TopBar from "./components/TopBar";
 import Sidebar from "./components/Sidebar";
-import ThreadList, { type RowActions } from "./components/ThreadList";
+import ThreadList from "./components/ThreadList";
 import SelectionToolbar from "./components/SelectionToolbar";
 import { loadRows } from "./lib/paging";
-import { emptySelection, selectAll, toggleSelected, isSelected, selectedCount, threadKey, type ThreadKey } from "./lib/selection";
 import Reader from "./components/Reader";
 import { InboxTabs, CATEGORY_TABS } from "./components/InboxTabs";
 import Onboarding from "./components/Onboarding";
 import ShortcutsHelp from "./components/ShortcutsHelp";
 import CommandPalette from "./components/CommandPalette";
 import LabelPicker from "./components/LabelPicker";
-import { draftFrom, draftFromMessage, emptyDraft, withSignature, hasContent, parseMailto } from "./lib/compose";
-import type { Command } from "./lib/palette";
-import { theme } from "./lib/theme";
+import { emptyDraft, parseMailto } from "./lib/compose";
+import { buildPaletteCommands } from "./lib/build-palette";
+import { createComposeController } from "./lib/use-compose";
+import { createSelectionController, type SelectionOverride } from "./lib/use-selection";
+import { createThreadActions, type ThreadActionRef } from "./lib/use-thread-actions";
 import SettingsPanel from "./components/SettingsPanel";
 import { TopProgress } from "./components/SyncIndicator";
 import { snack, SnackbarHost } from "./components/Snackbar";
@@ -29,13 +30,10 @@ import { installShortcuts } from "./lib/shortcuts";
 import { effectivePane, prefs as uiPrefs } from "./lib/prefs";
 import { mergeResults, needsServer, searchReady, serverSearchable } from "./lib/search";
 import type {
-  Draft,
-  SendResult,
   Account,
   Activity,
   Attachment,
   Category,
-  Label,
   Message,
   NotificationMode,
   OpenTarget,
@@ -46,7 +44,7 @@ import type {
   ThreadRow,
 } from "./lib/types";
 
-type ThreadRef = Pick<ThreadRow, "threadId" | "unread" | "starred" | "important"> & { accountId: number | null; subject?: string };
+type ThreadRef = ThreadActionRef;
 
 const VIEW_KEY = "pm.accountView";
 // Keep TipTap/ProseMirror out of the inbox startup path.
@@ -58,19 +56,6 @@ function demoLabel(params: URLSearchParams | null): string {
   if (/^clients$/i.test(v)) return "Label_1";
   if (/^receipts$/i.test(v)) return "Label_2";
   return v;
-}
-
-/** Optimistic per-thread state shown until the next reload confirms it. */
-interface Override {
-  unread?: boolean;
-  starred?: boolean;
-  important?: boolean;
-  category?: Category;
-  removed?: boolean;
-  removedFromCategory?: string;
-  removedFromLabel?: string;
-  addedLabels?: string[];
-  removedLabels?: string[];
 }
 
 export default function App() {
@@ -105,17 +90,8 @@ export default function App() {
   const [help, setHelp] = createSignal(false);
   const [settings, setSettings] = createSignal(false);
   const [palette, setPalette] = createSignal(false);
-  const [labelModal, setLabelModal] = createSignal<{ thread: ThreadRef; baseLabels: string[] } | null>(null);
-  const [compose, setCompose] = createSignal<{
-    key: number;
-    title: string;
-    initial: Draft;
-    accountId: number | null;
-    canPick: boolean;
-    startMaximized?: boolean;
-  } | null>(null);
   const [tick, setTick] = createSignal(0); // bump to reload after "mail-updated"
-  const [overrides, setOverrides] = createSignal<Record<string, Override>>({});
+  const [overrides, setOverrides] = createSignal<Record<string, SelectionOverride>>({});
   const [msgs, setMsgs] = createSignal<Message[]>([]);
   const [msgLoading, setMsgLoading] = createSignal(false);
   /** Which thread `msgs` belongs to; the reader must never show another thread's mail. */
@@ -300,203 +276,47 @@ export default function App() {
           : t;
       });
   });
-  const [selection, setSelection] = createSignal(emptySelection());
-  const [members, setMembers] = createSignal<ReadonlySet<string>>(new Set());
-  const [selectingAll, setSelectingAll] = createSignal(false);
-  const [bulkBusy, setBulkBusy] = createSignal(false);
-  const [bulkProgress, setBulkProgress] = createSignal("");
-  let selectionEpoch = 0;
-  let stopBulk = false;
-  const selectionCount = () => selectedCount(selection());
-  // Keyed on the debounced query: typing shouldn't clear the selection or
-  // reset the scroll — only an executed view change should.
-  const selectionScope = createMemo(() => JSON.stringify([accountView(), label(), tabsOn() ? category() : null, searchQ()]));
-  const selectionReady = () =>
-    !threads.loading &&
-    query().trim() === debounced().trim() &&
-    (!searching() || !needsServer(searchQ()) || serverState() === "done" || serverState() === "error");
-  createEffect(on(selectionScope, () => {
-    selectionEpoch++;
-    stopBulk = true;
-    setSelection(emptySelection());
-    setMembers(new Set<string>());
-    setSelectingAll(false);
-    setSelected(null);
-  }, { defer: true }));
-  const selectionKey = (key: string): ThreadKey => {
-    const at = key.indexOf(":");
-    return { accountId: Number(key.slice(0, at)), threadId: key.slice(at + 1) };
-  };
-  const checkAll = async () => {
-    if (!selectionReady() || selectingAll() || bulkBusy()) return;
-    const epoch = ++selectionEpoch;
-    setSelectingAll(true);
-    try {
-      // Unsupported local operators select exactly the loaded Gmail results.
-      const source = searching() && needsServer(searchQ())
-        ? { kind: "threads" as const, threads: rows().map(({ accountId, threadId }) => ({ accountId, threadId })) }
-        : { kind: "view" as const, accountId: accountView(), labelId: label(), category: tabsOn() ? category() : null, query: searchQ() };
-      const all = await api.createSelection(source);
-      if (epoch !== selectionEpoch) return;
-      setSelection(selectAll(all));
-    } catch (e) {
-      if (epoch === selectionEpoch) snack((e as Error).message);
-    } finally {
-      if (epoch === selectionEpoch) setSelectingAll(false);
-    }
-  };
-  // Ask about just the loaded keys; never transfer an entire mailbox to the UI.
-  const allSelection = createMemo(() => selection().all);
-  createEffect(() => {
-    const all = allSelection();
-    const keys = rows().map(({ accountId, threadId }) => ({ accountId, threadId }));
-    if (!all) return;
-    let live = true;
-    onCleanup(() => { live = false; });
-    const pages: Promise<ThreadKey[]>[] = [];
-    for (let i = 0; i < keys.length; i += 5000) pages.push(api.selectionMembers(all.id, keys.slice(i, i + 5000)));
-    void Promise.all(pages).then((found) => {
-      if (live) setMembers(new Set(found.flat().map(threadKey)));
-    }, () => { if (live) setMembers(new Set<string>()); });
+  // Overrides whose server call finished are dropped on the next reload.
+  const settled = new Set<string>();
+  const {
+    selection,
+    selectingAll,
+    bulkBusy,
+    bulkProgress,
+    selectionCount,
+    selectionScope,
+    selectionReady,
+    checked,
+    checkThread,
+    checkAll,
+    clearSelection,
+    markSelected,
+    bulkArchive,
+    bulkStar,
+    bulkTrash,
+    stopBulkAction,
+  } = createSelectionController({
+    rows,
+    selected,
+    setSelected,
+    accountView,
+    label,
+    labels,
+    inUserLabel,
+    tabsOn,
+    category,
+    query,
+    debounced,
+    searchQ,
+    searching,
+    threadsLoading: () => threads.loading,
+    serverState,
+    setOverrides,
+    settled,
+    bumpTick: () => setTick((n) => n + 1),
+    refetchLabels: () => void refetchLabels(),
+    refetchStatus: () => void refetchStatus(),
   });
-  const checked = (t: ThreadRow) => isSelected(selection(), threadKey(t), members().has(threadKey(t)));
-  const checkThread = (t: ThreadRow) => {
-    if (bulkBusy() || selectingAll() || !selectionReady()) return;
-    if (selection().all && !members().has(threadKey(t))) return;
-    setSelection((s) => toggleSelected(s, threadKey(t)));
-  };
-  const clearSelection = () => { selectionEpoch++; setSelection(emptySelection()); setMembers(new Set<string>()); };
-  const markSelected = async (targetRead: boolean) => {
-    if (bulkBusy() || !selectionCount() || !selectionReady()) return;
-    const chosen = selection();
-    stopBulk = false;
-    setBulkBusy(true);
-    setBulkProgress(`Marking selected conversations as ${targetRead ? "read" : "unread"}…`);
-
-    // 1. Instant optimistic update: update all visible matching rows immediately in 0ms!
-    const visibleChosen = rows().filter((t) => checked(t));
-    const toChange = visibleChosen.filter((t) => (targetRead ? t.unread : !t.unread));
-    const optimistic: Record<string, Override> = {};
-    for (const t of visibleChosen) {
-      optimistic[t.threadId] = { unread: !targetRead };
-    }
-    setOverrides((o) => ({ ...o, ...optimistic }));
-
-    let changed = 0;
-    let failed = 0;
-    try {
-      // Bulk folder sweep when the all-selection covers rows that aren't
-      // loaded (page-size independent; one page is 50 rows).
-      if (chosen.all && toChange.length === 0 && chosen.all.total > visibleChosen.length && targetRead) {
-        // Bulk folder selection with hundreds of unloaded items
-        const all = chosen.all;
-        const excluded = [...chosen.exceptions].map(selectionKey);
-        let offset = 0;
-        while (!stopBulk && offset < all.total) {
-          const result = await api.markSelectionRead(all.id, offset, offset === 0 ? excluded : []);
-          offset = result.nextOffset;
-          changed += result.changed;
-          failed += result.failed;
-          if (result.error || result.done) break;
-        }
-      } else {
-        // Fast targeted one-shot update of the threads that actually need changing
-        const targets = toChange.length > 0 ? toChange : visibleChosen;
-        const add = targetRead ? [] : ["UNREAD"];
-        const remove = targetRead ? ["UNREAD"] : [];
-        await Promise.all(
-          targets.map((t) =>
-            api.modifyThread(t.threadId, add, remove, t.accountId).then(
-              () => { changed++; settled.add(t.threadId); },
-              () => { failed++; }
-            )
-          )
-        );
-      }
-      clearSelection();
-      snack(`${changed > 0 ? changed.toLocaleString() : "Selected conversations"} marked as ${targetRead ? "read" : "unread"}`);
-    } catch (e) {
-      failed++;
-      snack((e as Error).message);
-    } finally {
-      setBulkBusy(false);
-      setTick((n) => n + 1);
-      void refetchLabels();
-      void refetchStatus();
-    }
-  };
-
-  const bulkModify = async (
-    progressLabel: string,
-    doneSummary: (n: number) => string,
-    makeOverride: (t: ThreadRow) => Override,
-    add: string[],
-    remove: string[],
-  ) => {
-    if (bulkBusy() || !selectionCount() || !selectionReady()) return;
-    const targets = rows().filter((t) => checked(t));
-    if (targets.length === 0) return;
-    stopBulk = false;
-    setBulkBusy(true);
-    setBulkProgress(progressLabel);
-    const optimistic: Record<string, Override> = {};
-    for (const t of targets) {
-      optimistic[t.threadId] = makeOverride(t);
-      if ((add.includes("TRASH") || remove.includes(label())) && selected() === t.threadId) setSelected(null);
-    }
-    setOverrides((o) => ({ ...o, ...optimistic }));
-    let changed = 0;
-    try {
-      for (let i = 0; i < targets.length && !stopBulk; i += 10) {
-        const batch = targets.slice(i, i + 10);
-        await Promise.all(
-          batch.map((t) =>
-            api.modifyThread(t.threadId, add, remove, t.accountId).then(
-              () => { changed++; settled.add(t.threadId); },
-              () => {},
-            ),
-          ),
-        );
-      }
-      clearSelection();
-      snack(doneSummary(changed || targets.length));
-    } catch (e) {
-      snack((e as Error).message);
-    } finally {
-      setBulkBusy(false);
-      setTick((n) => n + 1);
-      void refetchLabels();
-      void refetchStatus();
-    }
-  };
-
-  const bulkArchive = () => {
-    const targetLabel = inUserLabel() ? label() : "INBOX";
-    const labelText = inUserLabel() ? (labels().find((l) => l.id === label())?.name ?? "label") : "";
-    return bulkModify(
-      inUserLabel() ? `Removing "${labelText}"…` : "Archiving conversations…",
-      (n) => (inUserLabel() ? `Removed ${n.toLocaleString()} from ${labelText}` : `Archived ${n.toLocaleString()} conversation${n === 1 ? "" : "s"}`),
-      () => ({ removedFromLabel: targetLabel }),
-      [],
-      [targetLabel],
-    );
-  };
-  const bulkStar = () =>
-    bulkModify(
-      "Starring conversations…",
-      (n) => `Starred ${n.toLocaleString()} conversation${n === 1 ? "" : "s"}`,
-      () => ({ starred: true }),
-      ["STARRED"],
-      [],
-    );
-  const bulkTrash = () =>
-    bulkModify(
-      "Moving conversations to trash…",
-      (n) => `Moved ${n.toLocaleString()} conversation${n === 1 ? "" : "s"} to trash`,
-      () => ({ removedFromLabel: label(), removed: true }),
-      ["TRASH"],
-      ["INBOX"],
-    );
 
   const messages = createMemo(() => {
     // Nothing foreign can ever reach the reader, even mid-flight.
@@ -531,8 +351,6 @@ export default function App() {
       : msgs();
   });
 
-  // Overrides whose server call finished are dropped on the next reload.
-  const settled = new Set<string>();
   createEffect(
     on(threads, () => {
       if (settled.size === 0) return;
@@ -699,71 +517,23 @@ export default function App() {
 
   /** Link clicked inside an email: phishing check, then the system browser. */
   // ---- Compose: one docked window at a time; drafts autosave to Gmail.
-  let composeKey = 0;
-  const defaultAccount = () => accountView() ?? selectedAccount() ?? accounts()[0]?.id ?? null;
-  const openCompose = (initial: Draft, title: string, accountId: number | null, canPick: boolean) => {
-    if (compose()) {
-      snack("Finish or close the message you're writing first.");
-      return;
-    }
-    setCompose({ key: ++composeKey, title, initial, accountId, canPick });
-  };
-  const signed = (d: Draft, acct: number | null) =>
-    withSignature(d, (accounts().find((a) => a.id === acct) ?? accounts()[0])?.signature ?? "");
-  const newMessage = (initial: Draft = emptyDraft()) => openCompose(signed(initial, defaultAccount()), "New message", defaultAccount(), true);
-  const answer = async (m: Message, mode: "reply" | "reply_all" | "forward") => {
-    if (compose()) return snack("Finish or close the message you're writing first.");
-    const acct = selectedAccount();
-    try {
-      const init = await api.composeContext(m.id, mode, acct);
-      openCompose(signed(draftFrom(init, mode), acct), mode === "forward" ? "Forward" : mode === "reply_all" ? "Reply all" : "Reply", acct, false);
-    } catch (e) {
-      snack((e as Error).message);
-    }
-  };
-  const sends = new Map<number, { draft: Draft; accountId: number | null; title: string }>();
-  const sendDraft = async (d: Draft, accountId: number | null) => {
-    const c = compose();
-    setCompose(null);
-    try {
-      const s = await api.sendMessage(d, accountId);
-      const kept = { draft: { ...d, draftId: s.draftId }, accountId, title: c?.title ?? "New message" };
-      sends.set(s.sendId, kept);
-      if (s.delaySecs > 0)
-        snack(`Sending in ${s.delaySecs}s…`, {
-          duration: s.delaySecs * 1000,
-          action: {
-            label: "Undo",
-            run: () =>
-              void api.cancelSend(s.sendId).then((undone) => {
-                if (!undone) return snack("Already sent");
-                sends.delete(s.sendId);
-                setCompose({ key: ++composeKey, title: kept.title, initial: kept.draft, accountId, canPick: false });
-                snack("Sending undone");
-              }),
-          },
-        });
-      else snack("Sending…");
-    } catch (e) {
-      setCompose({ key: ++composeKey, title: c?.title ?? "New message", initial: d, accountId, canPick: c?.canPick ?? false });
-      snack((e as Error).message);
-    }
-  };
-  const closeCompose = (_d: Draft, _a: number | null, saved: boolean) => {
-    setCompose(null);
-    if (saved) snack("Saved to Drafts");
-  };
-  const discardCompose = async (d: Draft, accountId: number | null) => {
-    setCompose(null);
-    if (d.draftId) {
-      try {
-        await api.deleteDraft(d.draftId, accountId);
-      } catch (e) {
-        return snack((e as Error).message);
-      }
-    }
-    if (d.draftId || hasContent(d)) snack("Draft discarded");
-  };
+  const {
+    compose,
+    setCompose,
+    openCompose,
+    newMessage,
+    answer,
+    editDraftMessage,
+    sendDraft,
+    closeCompose,
+    discardCompose,
+    quickSend,
+    handleSendResult,
+  } = createComposeController({
+    accounts,
+    accountView,
+    selectedAccount,
+  });
 
   const openLink = async (href: string, text: string) => {
     const mail = parseMailto(href);
@@ -824,182 +594,39 @@ export default function App() {
   };
 
   // ---- Thread actions (optimistic, with rollback) ----
-  const modify = async (t: ThreadRef, change: Override, add: string[], remove: string[]) => {
-    const threadId = t.threadId;
-    const prev = overrides()[threadId];
-    setOverrides((o) => ({ ...o, [threadId]: { ...o[threadId], ...change } }));
-    try {
-      await api.modifyThread(threadId, add, remove, t.accountId);
-      settled.add(threadId);
-      return true;
-    } catch (e) {
-      setOverrides((o) => {
-        const n = { ...o };
-        if (prev) n[threadId] = prev;
-        else delete n[threadId];
-        return n;
-      });
-      snack((e as Error).message);
-      return false;
-    }
-  };
-
-  const activeUserLabelName = () => labels().find((l) => l.id === label())?.name ?? "label";
-
-  const archive = (t: ThreadRef) => {
-    if (selected() === t.threadId) setSelected(null);
-    if (inUserLabel()) {
-      const target = label();
-      const name = activeUserLabelName();
-      void modify(t, { removedFromLabel: target }, [], [target]).then((ok) => {
-        if (ok)
-          snack(`Removed from ${name}`, {
-            action: { label: "Undo", run: () => void modify(t, { removedFromLabel: undefined }, [target], []) },
-          });
-      });
-      return;
-    }
-    void modify(t, { removedFromLabel: "INBOX" }, [], ["INBOX"]).then((ok) => {
-      if (ok)
-        snack("Conversation archived", {
-          action: { label: "Undo", run: () => void modify(t, { removedFromLabel: undefined }, ["INBOX"], []) },
-        });
-    });
-  };
-  const restoreToInbox = (t: ThreadRef) => {
-    if (selected() === t.threadId) setSelected(null);
-    void modify(t, { removedFromLabel: "TRASH", removed: true }, ["INBOX"], ["TRASH"]).then((ok) => {
-      if (ok)
-        snack("Conversation moved to Inbox", {
-          action: { label: "Undo", run: () => void modify(t, { removed: false }, ["TRASH"], ["INBOX"]) },
-        });
-    });
-  };
-  const notSpam = (t: ThreadRef) => {
-    if (selected() === t.threadId) setSelected(null);
-    void modify(t, { removedFromLabel: "SPAM", removed: true }, ["INBOX"], ["SPAM"]).then((ok) => {
-      if (ok)
-        snack("Marked as not spam", {
-          action: { label: "Undo", run: () => void modify(t, { removed: false }, ["SPAM"], ["INBOX"]) },
-        });
-    });
-  };
-  const trash = (t: ThreadRef) => {
-    if (selected() === t.threadId) setSelected(null);
-    void modify(t, { removedFromLabel: "INBOX", removed: true }, ["TRASH"], ["INBOX"]).then((ok) => {
-      if (ok)
-        snack("Conversation moved to trash", {
-          action: { label: "Undo", run: () => void modify(t, { removed: false }, ["INBOX"], ["TRASH"]) },
-        });
-    });
-  };
-  const markSpam = (t: ThreadRef) => {
-    if (selected() === t.threadId) setSelected(null);
-    void modify(t, { removedFromLabel: "INBOX", removed: true }, ["SPAM"], ["INBOX"]).then((ok) => {
-      if (ok)
-        snack("Marked as spam", {
-          action: { label: "Undo", run: () => void modify(t, { removed: false }, ["INBOX"], ["SPAM"]) },
-        });
-    });
-  };
-  const toggleImportant = (t: ThreadRef) => {
-    const next = !t.important;
-    void modify(t, { important: next }, next ? ["IMPORTANT"] : [], next ? [] : ["IMPORTANT"]).then((ok) => {
-      if (ok) snack(next ? "Marked as important" : "Marked as not important");
-    });
-  };
-  /** `quiet`: an implicit read-on-open (row click, toast, deep link) — no snackbar. */
-  const setRead = (t: ThreadRef, read: boolean, quiet = false) => {
-    if (!read && selected() === t.threadId) setSelected(null); // Gmail closes on "mark unread"
-    void modify(t, { unread: !read }, read ? [] : ["UNREAD"], read ? ["UNREAD"] : []).then((ok) => {
-      if (ok && !quiet) snack(read ? "Marked as read" : "Marked as unread");
-    });
-  };
-  const toggleStar = (t: ThreadRef) => {
-    const next = !t.starred;
-    void modify(t, { starred: next }, next ? ["STARRED"] : [], next ? [] : ["STARRED"]).then((ok) => {
-      if (ok) snack(next ? "Starred conversation" : "Removed star");
-    });
-  };
-
-  const openLabelPicker = async (t: ThreadRef) => {
-    let baseLabels: string[] = [];
-    if (msgsThread() === t.threadId) {
-      baseLabels = [...new Set(messages().flatMap((m) => m.labelIds))];
-    } else {
-      try {
-        const list = await api.thread(t.threadId, t.accountId);
-        baseLabels = [...new Set(list.flatMap((m) => m.labelIds))];
-      } catch {
-        baseLabels = [];
-      }
-    }
-    setLabelModal({ thread: t, baseLabels });
-  };
-
-  const toggleThreadLabel = async (t: ThreadRef, l: Label, apply: boolean) => {
-    const prevOv = overrides()[t.threadId];
-    const added = new Set(prevOv?.addedLabels ?? []);
-    const removed = new Set(prevOv?.removedLabels ?? []);
-    if (apply) {
-      added.add(l.id);
-      removed.delete(l.id);
-    } else {
-      added.delete(l.id);
-      removed.add(l.id);
-    }
-    const change: Override = {
-      addedLabels: [...added],
-      removedLabels: [...removed],
-      ...(label() === l.id && !apply ? { removedFromLabel: l.id } : {}),
-      ...(label() === l.id && apply ? { removedFromLabel: undefined } : {}),
-    };
-    const ok = await modify(t, change, apply ? [l.id] : [], apply ? [] : [l.id]);
-    if (ok) {
-      setLabelModal((cur) => {
-        if (!cur || cur.thread.threadId !== t.threadId) return cur;
-        const nextBase = apply
-          ? cur.baseLabels.includes(l.id) ? cur.baseLabels : [...cur.baseLabels, l.id]
-          : cur.baseLabels.filter((id) => id !== l.id);
-        return { ...cur, baseLabels: nextBase };
-      });
-      void refetchLabels();
-      snack(apply ? `Labeled "${l.name}"` : `Removed "${l.name}"`);
-    }
-  };
-
-  const createAndRefreshLabel = async (t: ThreadRef, name: string): Promise<Label | null> => {
-    try {
-      const created = await api.createLabel(name, t.accountId ?? accountView());
-      await refetchLabels();
-      return created;
-    } catch (e) {
-      snack((e as Error).message);
-      return null;
-    }
-  };
-
-  const actions: RowActions = {
-    get archive() {
-      return inInbox() || inUserLabel() ? archive : undefined;
-    },
-    get archiveTitle() {
-      return inUserLabel() ? `Remove "${activeUserLabelName()}"` : "Archive";
-    },
-    get untrash() {
-      return label() === "TRASH" ? restoreToInbox : undefined;
-    },
-    get notSpam() {
-      return label() === "SPAM" ? notSpam : undefined;
-    },
-    labelPicker: (t) => void openLabelPicker(t),
+  const {
+    activeUserLabelName,
+    archive,
+    restoreToInbox,
+    notSpam,
     trash,
     markSpam,
-    toggleRead: (t) => setRead(t, t.unread),
-    toggleStar,
     toggleImportant,
-    moveToCategory: (t, c) => void moveToTab(t, c),
-  };
+    setRead,
+    toggleStar,
+    moveToTab,
+    labelModal,
+    setLabelModal,
+    openLabelPicker,
+    toggleThreadLabel,
+    createAndRefreshLabel,
+    actions,
+  } = createThreadActions({
+    selected,
+    setSelected,
+    accountView,
+    label,
+    labels,
+    inInbox,
+    inUserLabel,
+    category,
+    msgsThread,
+    messages,
+    overrides,
+    setOverrides,
+    settled,
+    refetchLabels: () => void refetchLabels(),
+  });
   /** The open thread, else the row under the keyboard cursor. */
   const current = (): ThreadRef | undefined => {
     const id = selected();
@@ -1016,10 +643,6 @@ export default function App() {
           important: m.some((x) => x.labelIds.includes("IMPORTANT")),
         }
       : undefined;
-  };
-
-  const editDraftMessage = (m: Message, accountId: number | null) => {
-    openCompose(draftFromMessage(m), "Edit draft", accountId, false);
   };
 
   const openThread = async (t: ThreadRow, index: number) => {
@@ -1074,61 +697,6 @@ export default function App() {
     markOpenedRead(t.threadId, t.accountId);
   };
 
-  // Move a thread to another Gmail inbox tab (CATEGORY_* labels).
-  const moveToTab = async (t: ThreadRef, c: Category) => {
-    const others = CATEGORY_TABS.map((x) => x.id).filter((x) => x !== c);
-    const prev = overrides()[t.threadId];
-    const sourceCategory = category();
-    // Real-time optimistic removal from the current category view and update category metadata
-    setOverrides((o) => ({
-      ...o,
-      [t.threadId]: {
-        ...o[t.threadId],
-        removedFromCategory: sourceCategory ?? undefined,
-        category: c,
-      },
-    }));
-    // Note: Do NOT close reader when moving categories; keep reading uninterrupted
-    try {
-      await api.modifyThread(t.threadId, [c], others, t.accountId);
-      settled.add(t.threadId);
-      snack(`Moved to ${CATEGORY_TABS.find((x) => x.id === c)?.name ?? "tab"}`, {
-        action: {
-          label: "Undo",
-          run: () => {
-            setOverrides((o) => {
-              const n = { ...o };
-              if (prev) n[t.threadId] = prev;
-              else delete n[t.threadId];
-              return n;
-            });
-            void api.modifyThread(t.threadId, sourceCategory ? [sourceCategory] : [], [c], t.accountId);
-          },
-        },
-      });
-    } catch (e) {
-      setOverrides((o) => {
-        const n = { ...o };
-        if (prev) n[t.threadId] = prev;
-        else delete n[t.threadId];
-        return n;
-      });
-      snack((e as Error).message);
-    }
-  };
-
-  const quickSend = async (m: Message, text: string, mode: "reply" | "reply_all") => {
-    const acct = selectedAccount();
-    try {
-      const init = await api.composeContext(m.id, mode, acct);
-      const d = signed(draftFrom(init, mode), acct);
-      d.body = text;
-      d.html = `<p>${text.replace(/\n/g, "<br>")}</p>`;
-      await sendDraft(d, acct);
-    } catch (e) {
-      snack((e as Error).message);
-    }
-  };
   const goto = (id: string) =>
     batch(() => {
       setQuery("");
@@ -1165,14 +733,13 @@ export default function App() {
       markOpenedRead(initThread, 1);
     }
     if (isDemo && urlParams?.has("compose")) {
-      setCompose({
-        key: ++composeKey,
-        title: "New message",
-        initial: { ...emptyDraft(), ...DEMO_COMPOSE, attachments: [...DEMO_COMPOSE.attachments] },
-        accountId: 1,
-        canPick: true,
-        startMaximized: urlParams.get("compose") === "max",
-      });
+      openCompose(
+        { ...emptyDraft(), ...DEMO_COMPOSE, attachments: [...DEMO_COMPOSE.attachments] },
+        "New message",
+        1,
+        true,
+        urlParams.get("compose") === "max",
+      );
     }
     if (isDemo && urlParams?.has("settings")) {
       setSettings(true);
@@ -1201,15 +768,7 @@ export default function App() {
         // A status for an account we don't know yet (just added): reload.
         if (status() && !status()!.accounts.some((a) => a.id === s.accountId)) void refetchStatus();
       }),
-      onEvent<SendResult>("send-result", (r) => {
-        const kept = sends.get(r.sendId);
-        sends.delete(r.sendId);
-        if (r.status === "sent") snack("Message sent");
-        else
-          snack(`Couldn't send. ${r.message ?? ""} It's saved in Drafts.`, {
-            action: kept ? { label: "Open", run: () => openCompose(kept.draft, kept.title, kept.accountId, false) } : undefined,
-          });
-      }),
+      onEvent<import("./lib/types").SendResult>("send-result", handleSendResult),
       onEvent<Activity>("sync-activity", (a) => setActivity((xs) => [...xs.slice(-59), a])),
       onEvent<OpenTarget>("open-thread", (t) => {
         void api.takePendingOpen();
@@ -1416,77 +975,41 @@ export default function App() {
     return { icon: "inboxEmpty", title: `Nothing in ${name}`, hint: "Older mail appears here as the download progresses." };
   };
   // Everything the Ctrl+K palette can do, built fresh when it opens.
-  const paletteCommands = (): Command[] => {
-    const cmds: Command[] = [];
-    const t = current();
-    const add = (c: Omit<Command, "id"> & { id?: string }) => cmds.push({ id: c.id ?? `${c.group}:${c.title}`, ...c });
-    if (t) {
-      if (label() === "TRASH") add({ group: "Conversation", title: "Move to Inbox", icon: "unarchive", run: () => restoreToInbox(t) });
-      else if (label() === "SPAM") add({ group: "Conversation", title: "Not spam", icon: "checkCircle", run: () => notSpam(t) });
-      else if (inInbox() || inUserLabel()) add({ group: "Conversation", title: inUserLabel() ? `Remove "${activeUserLabelName()}"` : "Archive", icon: "archive", keys: "e", run: () => archive(t) });
-      add({ group: "Conversation", title: "Apply labels", icon: "label", keys: "l", words: "label tag move", run: () => void openLabelPicker(t) });
-      add({ group: "Conversation", title: t.starred ? "Remove star" : "Star", icon: "star", keys: "s", run: () => toggleStar(t) });
-      add({ group: "Conversation", title: t.unread ? "Mark as read" : "Mark as unread", icon: t.unread ? "markRead" : "markUnread", keys: t.unread ? "Shift+I" : "Shift+U", run: () => setRead(t, t.unread) });
-      const code = [...messages()].reverse().find((m) => m.otpCode)?.otpCode;
-      if (code) add({ group: "Conversation", title: "Copy verification code", icon: "copy", keys: "Shift+C", words: "otp", run: () => void copyCode(code) });
-      if (selected()) add({ group: "Conversation", title: "Back to list", icon: "back", keys: "u", run: () => setSelected(null) });
-      if (tabsOn())
-        for (const c of CATEGORY_TABS)
-          if (c.id !== category())
-            add({ group: "Conversation", title: `Move to ${c.name}`, icon: c.icon, words: "tab category move", run: () => void moveToTab(t, c.id) });
-    }
-    if (tabsOn()) {
-      add({ group: "Go to", title: "All tab", icon: "allInbox", words: "tab category all inbox", run: () => batch(() => (setCategory(null), setSelected(null))) });
-      for (const c of CATEGORY_TABS)
-        add({ group: "Go to", title: `${c.name} tab`, icon: c.icon, words: "tab category inbox", run: () => batch(() => (setCategory(c.id), setSelected(null))) });
-    }
-    const system: [string, string, IconName][] = [
-      ["INBOX", "Inbox", "inbox"],
-      ["STARRED", "Starred", "star"],
-      ["IMPORTANT", "Important", "important"],
-      ["SENT", "Sent", "send"],
-      ["DRAFT", "Drafts", "draft"],
-      ["SPAM", "Spam", "spam"],
-      ["TRASH", "Trash", "trash"],
-    ];
-    for (const [id, name, icon] of system) add({ group: "Go to", title: name, icon, words: "go open folder", run: () => goto(id) });
-    for (const l of labels())
-      if (l.kind === "user") add({ group: "Go to", title: labelName(l.id, l.name), icon: "label", hint: "Label", words: "label", run: () => goto(l.id) });
-    if (accounts().length > 1) {
-      add({ group: "Accounts", title: "All inboxes", icon: "allInbox", keys: "Ctrl+0", words: "unified switch", run: () => batch(() => (setAccountView(null), setSelected(null))) });
-      accounts().forEach((a, idx) =>
-        add({
-          group: "Accounts",
-          title: a.email,
-          icon: "person",
-          keys: idx < 9 ? `Ctrl+${idx + 1}` : undefined,
-          hint: a.unread ? `${a.unread} unread` : undefined,
-          words: "switch account",
-          run: () => batch(() => (setAccountView(a.id), setSelected(null))),
-        }),
-      );
-    }
-    add({ group: "Accounts", title: "Add another account", icon: "add", words: "sign in google", run: () => setOnboarding({ mode: "add" }) });
-    add({ group: "Actions", title: "Compose", icon: "pencil", keys: "c", words: "new write email message", run: () => newMessage() });
-    if (selected() && messages().length) {
-      const last = messages()[messages().length - 1];
-      add({ group: "Conversation", title: "Reply", icon: "reply", keys: "r", run: () => void answer(last, "reply") });
-      add({ group: "Conversation", title: "Reply all", icon: "replyAll", keys: "a", run: () => void answer(last, "reply_all") });
-      add({ group: "Conversation", title: "Forward", icon: "forward", keys: "f", run: () => void answer(last, "forward") });
-    }
-    add({ group: "Actions", title: "Check mail now", icon: "refresh", keys: "Shift+R", words: "sync refresh", run: () => void api.syncNow() });
-    add({ group: "Actions", title: "Search mail", icon: "search", keys: "/", run: () => searchInput?.focus() });
-    add({ group: "Layout", title: "Open emails: side pane", icon: "splitRight", words: "reading pane split right list", run: () => uiPrefs.setPane("right") });
-    add({ group: "Layout", title: "Open emails: below list", icon: "splitBottom", words: "reading pane split bottom", run: () => uiPrefs.setPane("bottom") });
-    add({ group: "Layout", title: "Open emails: full view", icon: "noSplit", words: "reading pane full page no split gmail", run: () => uiPrefs.setPane("full") });
-    add({ group: "Layout", title: collapsed() ? "Expand sidebar" : "Collapse sidebar", icon: "menu", run: () => setCollapsed((c) => !c) });
-    add({ group: "Appearance", title: "Theme: system", icon: "auto", words: "dark light", run: () => theme.set("system") });
-    add({ group: "Appearance", title: "Theme: light", icon: "sun", run: () => theme.set("light") });
-    add({ group: "Appearance", title: "Theme: dark", icon: "moon", run: () => theme.set("dark") });
-    add({ group: "App", title: "Settings", icon: "settings", keys: ",", words: "preferences options", run: () => setSettings(true) });
-    add({ group: "App", title: "Keyboard shortcuts", icon: "keyboard", keys: "?", words: "help", run: () => setHelp(true) });
-    return cmds;
-  };
+  const paletteCommands = () =>
+    buildPaletteCommands({
+      current,
+      selected,
+      messages,
+      label,
+      labels,
+      inInbox,
+      inUserLabel,
+      activeUserLabelName,
+      tabsOn,
+      category,
+      accounts,
+      collapsed,
+      archive,
+      restoreToInbox,
+      notSpam,
+      openLabelPicker: (t) => void openLabelPicker(t),
+      toggleStar,
+      setRead,
+      copyCode: (c) => void copyCode(c),
+      setSelected,
+      setCategory,
+      setAccountView,
+      moveToTab: (t, c) => void moveToTab(t, c),
+      goto,
+      setOnboarding,
+      newMessage: () => newMessage(),
+      answer: (m, mode) => void answer(m, mode),
+      syncNow: () => void api.syncNow(),
+      focusSearch: () => searchInput?.focus(),
+      toggleCollapsed: () => setCollapsed((c) => !c),
+      openSettings: () => setSettings(true),
+      openHelp: () => setHelp(true),
+    });
 
   // Reading pane: right / bottom / full page, falling back to full page
   // when the window is too small for the split.
@@ -1634,7 +1157,7 @@ export default function App() {
                 onArchive={inInbox() || inUserLabel() ? () => void bulkArchive() : undefined}
                 onStar={() => void bulkStar()}
                 onTrash={label() !== "TRASH" ? () => void bulkTrash() : undefined}
-                onStop={() => { stopBulk = true; setBulkProgress("Stopping after this batch…"); }}
+                onStop={stopBulkAction}
               />
               <Show when={searching()}>
                 <div class="flex min-h-9 shrink-0 flex-wrap items-center gap-2 border-b border-divider px-4 py-1 text-xs text-muted" role="status">

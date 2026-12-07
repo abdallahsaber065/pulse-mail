@@ -234,7 +234,7 @@ export default function Reader(p: Props) {
           <Show when={p.onRestoreInbox}>
             <button
               type="button"
-              class="flex h-8 items-center gap-1.5 rounded-full bg-surface-container px-3 text-xs font-medium text-primary hover:bg-primary/10 transition-colors"
+              class="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-surface-container px-3 text-xs font-medium text-primary hover:bg-primary/10 transition-colors"
               onClick={() => p.onRestoreInbox!()}
             >
               <Icon name={p.restoreLabel === "Not spam" ? "checkCircle" : "unarchive"} size={16} />
@@ -331,16 +331,16 @@ export default function Reader(p: Props) {
               })()}
             </div>
           </Show>
-          <div class="ml-auto flex items-center gap-1">
+          <div class="ml-auto flex shrink-0 items-center gap-1">
             <Show when={p.messages.length > 1}>
               <button
                 type="button"
-                class="rounded-full px-2.5 py-1 text-xs font-medium text-muted hover:bg-hover hover:text-text transition-colors"
+                class="shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-medium text-muted hover:bg-hover hover:text-text transition-colors"
                 onClick={toggleAllMessages}
               >
                 {allExpanded() ? "Collapse all" : "Expand all"}
               </button>
-              <span class="pr-2 text-xs text-faint">{p.messages.length} messages</span>
+              <span class="shrink-0 whitespace-nowrap pr-2 text-xs text-faint">{p.messages.length} messages</span>
             </Show>
             <Show when={theme.isDark()}>
               <Btn
