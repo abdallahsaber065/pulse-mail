@@ -783,6 +783,16 @@ impl Store {
         tx.commit()
     }
 
+    pub fn upsert_label(&self, account_id: i64, l: &LabelRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO labels(account_id, id, name, kind, unread, total) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(account_id, id) DO UPDATE SET name = excluded.name, kind = excluded.kind,
+               unread = excluded.unread, total = excluded.total",
+            params![account_id, l.id, l.name, l.kind, l.unread, l.total],
+        )?;
+        Ok(())
+    }
+
     /// Inbox tabs for an account (None = all): (category, unread threads, threads).
     pub fn category_counts(&self, account_id: Option<i64>) -> Result<Vec<(String, i64, i64)>> {
         let mut stmt = self.conn.prepare_cached(&format!(
@@ -2488,5 +2498,33 @@ mod tests {
         s.shrink_memory().unwrap();
         let (before, after) = s.compact_cache().unwrap();
         assert!(after <= before);
+    }
+
+    #[test]
+    fn upsert_label_inserts_and_updates_label() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = s.upsert_account("a@example.com", 1).unwrap().id;
+        let label = LabelRow {
+            id: "Label_42".into(),
+            name: "Invoices".into(),
+            kind: "user".into(),
+            unread: 0,
+            total: 0,
+        };
+        s.upsert_label(a, &label).unwrap();
+        let updated = LabelRow {
+            name: "Invoices / 2026".into(),
+            unread: 2,
+            total: 5,
+            ..label
+        };
+        s.upsert_label(a, &updated).unwrap();
+        s.upsert_message(a, &msg("m1", "t1", 100, &["Label_42", "UNREAD"], "Invoice #1"))
+            .unwrap();
+        let list = s.list_labels(a).unwrap();
+        let found = list.iter().find(|l| l.id == "Label_42").unwrap();
+        assert_eq!(found.name, "Invoices / 2026");
+        assert_eq!(found.unread, 1);
+        assert_eq!(found.total, 5);
     }
 }

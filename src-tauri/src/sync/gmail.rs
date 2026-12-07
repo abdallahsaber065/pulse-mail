@@ -417,6 +417,21 @@ impl Gmail {
         Ok(self.get::<LabelList>(token, "/labels", &[]).await?.labels)
     }
 
+    /// Create a user label in Gmail.
+    pub async fn create_label(&self, token: &Secret, name: &str) -> Result<Label, GmailError> {
+        self.write_json(
+            token,
+            reqwest::Method::POST,
+            "/labels",
+            &serde_json::json!({
+                "name": name,
+                "labelListVisibility": "labelShow",
+                "messageListVisibility": "show",
+            }),
+        )
+        .await
+    }
+
     /// Ids of the newest messages, optionally limited to a label and/or a
     /// search query (e.g. `newer_than:60d`). Newest first.
     pub async fn list_message_ids(

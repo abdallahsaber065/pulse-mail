@@ -29,6 +29,7 @@
     "allow-set-autostart",
     "allow-load-thread",
     "allow-modify-thread",
+    "allow-create-label",
     "allow-compact-cache",
     "allow-evict-cache",
     "allow-rebuild-search-index",

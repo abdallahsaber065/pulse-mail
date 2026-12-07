@@ -22,6 +22,15 @@ pub fn label_id(id: &str) -> Result<(), CmdError> {
     }
 }
 
+/// User-facing label name when creating a Gmail label.
+pub fn label_name(name: &str) -> Result<String, CmdError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 225 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(CmdError::new("Enter a label name (up to 225 characters)."));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Free text with a length cap (search queries, etc.).
 pub fn text(s: &str, max: usize) -> Result<(), CmdError> {
     if s.len() <= max && !s.contains('\0') {
@@ -62,6 +71,10 @@ mod tests {
         }
         assert!(label_id("Label_12").is_ok() && label_id("CATEGORY_SOCIAL").is_ok());
         assert!(label_id("INBOX OR 1=1").is_err());
+        assert_eq!(label_name("  Clients / VIP ").unwrap(), "Clients / VIP");
+        assert!(label_name("   ").is_err());
+        assert!(label_name("bad\nname").is_err());
+        assert!(label_name(&"a".repeat(226)).is_err());
     }
 
     #[test]

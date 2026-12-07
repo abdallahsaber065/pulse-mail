@@ -948,6 +948,45 @@ pub async fn modify_thread(
     Ok(())
 }
 
+/// Create a custom Gmail user label and persist it locally so the sidebar and
+/// label picker see it immediately.
+#[tauri::command]
+pub async fn create_label(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+    account_id: Option<i64>,
+) -> CmdResult<LabelRow> {
+    let trimmed = validate::label_name(&name)?;
+    let engine = engine_for(&state, account_id).await?;
+    let acct = engine.account_id();
+    let created = engine
+        .with_token(|t| {
+            let e = engine.clone();
+            let trimmed = trimmed.clone();
+            async move { e.gmail().create_label(&t, &trimmed).await }
+        })
+        .await?;
+    let row = LabelRow {
+        id: created.id,
+        name: created.name,
+        kind: if created.kind.is_empty() {
+            "user".into()
+        } else {
+            created.kind
+        },
+        unread: created.messages_unread,
+        total: created.messages_total,
+    };
+    state
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .upsert_label(acct, &row)?;
+    let _ = app.emit("mail-updated", ());
+    Ok(row)
+}
+
 /// Recent activity of every account, oldest first.
 #[tauri::command]
 pub fn get_activity(state: State<'_, AppState>) -> Vec<Activity> {

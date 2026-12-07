@@ -10,6 +10,7 @@ import { InboxTabs, CATEGORY_TABS } from "./components/InboxTabs";
 import Onboarding from "./components/Onboarding";
 import ShortcutsHelp from "./components/ShortcutsHelp";
 import CommandPalette from "./components/CommandPalette";
+import LabelPicker from "./components/LabelPicker";
 import { draftFrom, draftFromMessage, emptyDraft, withSignature, hasContent, parseMailto } from "./lib/compose";
 import type { Command } from "./lib/palette";
 import { theme } from "./lib/theme";
@@ -23,7 +24,7 @@ import { DEMO, DEMO_COMPOSE } from "./lib/mock";
 import DemoToast from "./components/DemoToast";
 import { labelName } from "./lib/format";
 import { checkLink } from "./lib/links";
-import { combineSync, windowLabel } from "./lib/accounts";
+import { accountColor, combineSync, windowLabel } from "./lib/accounts";
 import { installShortcuts } from "./lib/shortcuts";
 import { effectivePane, prefs as uiPrefs } from "./lib/prefs";
 import { mergeResults, needsServer, searchReady, serverSearchable } from "./lib/search";
@@ -34,6 +35,7 @@ import type {
   Activity,
   Attachment,
   Category,
+  Label,
   Message,
   NotificationMode,
   OpenTarget,
@@ -44,7 +46,7 @@ import type {
   ThreadRow,
 } from "./lib/types";
 
-type ThreadRef = Pick<ThreadRow, "threadId" | "unread" | "starred" | "important"> & { accountId: number | null };
+type ThreadRef = Pick<ThreadRow, "threadId" | "unread" | "starred" | "important"> & { accountId: number | null; subject?: string };
 
 const VIEW_KEY = "pm.accountView";
 // Keep TipTap/ProseMirror out of the inbox startup path.
@@ -67,6 +69,8 @@ interface Override {
   removed?: boolean;
   removedFromCategory?: string;
   removedFromLabel?: string;
+  addedLabels?: string[];
+  removedLabels?: string[];
 }
 
 export default function App() {
@@ -101,6 +105,7 @@ export default function App() {
   const [help, setHelp] = createSignal(false);
   const [settings, setSettings] = createSignal(false);
   const [palette, setPalette] = createSignal(false);
+  const [labelModal, setLabelModal] = createSignal<{ thread: ThreadRef; baseLabels: string[] } | null>(null);
   const [compose, setCompose] = createSignal<{
     key: number;
     title: string;
@@ -140,6 +145,10 @@ export default function App() {
       };
     });
   });
+  const accountColors = createMemo<Record<number, string> | undefined>(() => {
+    if (accounts().length <= 1 || accountView() != null) return undefined;
+    return Object.fromEntries(accounts().map((a) => [a.id, accountColor(a)]));
+  });
   const sync = createMemo(() => combineSync(accounts().map((a) => a.sync)));
   const signedIn = createMemo(() => (status()?.accounts.length ?? 0) > 0);
   // Forget a view of an account that was removed.
@@ -154,6 +163,7 @@ export default function App() {
     else localStorage.setItem(VIEW_KEY, String(v));
   });
   const inInbox = () => label() === "INBOX" && !searchQ();
+  const inUserLabel = () => label().startsWith("Label_") && !searchQ();
   // Gmail inbox tabs: on when the viewed account (or any, in All inboxes) wants them.
   const [category, setCategory] = createSignal<Category | null>(null);
   const tabsOn = createMemo(() => {
@@ -415,6 +425,79 @@ export default function App() {
       void refetchStatus();
     }
   };
+
+  const bulkModify = async (
+    progressLabel: string,
+    doneSummary: (n: number) => string,
+    makeOverride: (t: ThreadRow) => Override,
+    add: string[],
+    remove: string[],
+  ) => {
+    if (bulkBusy() || !selectionCount() || !selectionReady()) return;
+    const targets = rows().filter((t) => checked(t));
+    if (targets.length === 0) return;
+    stopBulk = false;
+    setBulkBusy(true);
+    setBulkProgress(progressLabel);
+    const optimistic: Record<string, Override> = {};
+    for (const t of targets) {
+      optimistic[t.threadId] = makeOverride(t);
+      if ((add.includes("TRASH") || remove.includes(label())) && selected() === t.threadId) setSelected(null);
+    }
+    setOverrides((o) => ({ ...o, ...optimistic }));
+    let changed = 0;
+    try {
+      for (let i = 0; i < targets.length && !stopBulk; i += 10) {
+        const batch = targets.slice(i, i + 10);
+        await Promise.all(
+          batch.map((t) =>
+            api.modifyThread(t.threadId, add, remove, t.accountId).then(
+              () => { changed++; settled.add(t.threadId); },
+              () => {},
+            ),
+          ),
+        );
+      }
+      clearSelection();
+      snack(doneSummary(changed || targets.length));
+    } catch (e) {
+      snack((e as Error).message);
+    } finally {
+      setBulkBusy(false);
+      setTick((n) => n + 1);
+      void refetchLabels();
+      void refetchStatus();
+    }
+  };
+
+  const bulkArchive = () => {
+    const targetLabel = inUserLabel() ? label() : "INBOX";
+    const labelText = inUserLabel() ? (labels().find((l) => l.id === label())?.name ?? "label") : "";
+    return bulkModify(
+      inUserLabel() ? `Removing "${labelText}"…` : "Archiving conversations…",
+      (n) => (inUserLabel() ? `Removed ${n.toLocaleString()} from ${labelText}` : `Archived ${n.toLocaleString()} conversation${n === 1 ? "" : "s"}`),
+      () => ({ removedFromLabel: targetLabel }),
+      [],
+      [targetLabel],
+    );
+  };
+  const bulkStar = () =>
+    bulkModify(
+      "Starring conversations…",
+      (n) => `Starred ${n.toLocaleString()} conversation${n === 1 ? "" : "s"}`,
+      () => ({ starred: true }),
+      ["STARRED"],
+      [],
+    );
+  const bulkTrash = () =>
+    bulkModify(
+      "Moving conversations to trash…",
+      (n) => `Moved ${n.toLocaleString()} conversation${n === 1 ? "" : "s"} to trash`,
+      () => ({ removedFromLabel: label(), removed: true }),
+      ["TRASH"],
+      ["INBOX"],
+    );
+
   const messages = createMemo(() => {
     // Nothing foreign can ever reach the reader, even mid-flight.
     if (msgsThread() !== selected()) return [];
@@ -430,6 +513,13 @@ export default function App() {
             labelIds = x.important
               ? (labelIds.includes("IMPORTANT") ? labelIds : [...labelIds, "IMPORTANT"])
               : labelIds.filter((l) => l !== "IMPORTANT");
+          }
+          if (x.addedLabels?.length) {
+            for (const al of x.addedLabels) if (!labelIds.includes(al)) labelIds = [...labelIds, al];
+          }
+          if (x.removedLabels?.length) {
+            const rem = new Set(x.removedLabels);
+            labelIds = labelIds.filter((l) => !rem.has(l));
           }
           return {
             ...m,
@@ -754,12 +844,43 @@ export default function App() {
     }
   };
 
+  const activeUserLabelName = () => labels().find((l) => l.id === label())?.name ?? "label";
+
   const archive = (t: ThreadRef) => {
     if (selected() === t.threadId) setSelected(null);
+    if (inUserLabel()) {
+      const target = label();
+      const name = activeUserLabelName();
+      void modify(t, { removedFromLabel: target }, [], [target]).then((ok) => {
+        if (ok)
+          snack(`Removed from ${name}`, {
+            action: { label: "Undo", run: () => void modify(t, { removedFromLabel: undefined }, [target], []) },
+          });
+      });
+      return;
+    }
     void modify(t, { removedFromLabel: "INBOX" }, [], ["INBOX"]).then((ok) => {
       if (ok)
         snack("Conversation archived", {
           action: { label: "Undo", run: () => void modify(t, { removedFromLabel: undefined }, ["INBOX"], []) },
+        });
+    });
+  };
+  const restoreToInbox = (t: ThreadRef) => {
+    if (selected() === t.threadId) setSelected(null);
+    void modify(t, { removedFromLabel: "TRASH", removed: true }, ["INBOX"], ["TRASH"]).then((ok) => {
+      if (ok)
+        snack("Conversation moved to Inbox", {
+          action: { label: "Undo", run: () => void modify(t, { removed: false }, ["TRASH"], ["INBOX"]) },
+        });
+    });
+  };
+  const notSpam = (t: ThreadRef) => {
+    if (selected() === t.threadId) setSelected(null);
+    void modify(t, { removedFromLabel: "SPAM", removed: true }, ["INBOX"], ["SPAM"]).then((ok) => {
+      if (ok)
+        snack("Marked as not spam", {
+          action: { label: "Undo", run: () => void modify(t, { removed: false }, ["SPAM"], ["INBOX"]) },
         });
     });
   };
@@ -801,10 +922,77 @@ export default function App() {
     });
   };
 
+  const openLabelPicker = async (t: ThreadRef) => {
+    let baseLabels: string[] = [];
+    if (msgsThread() === t.threadId) {
+      baseLabels = [...new Set(messages().flatMap((m) => m.labelIds))];
+    } else {
+      try {
+        const list = await api.thread(t.threadId, t.accountId);
+        baseLabels = [...new Set(list.flatMap((m) => m.labelIds))];
+      } catch {
+        baseLabels = [];
+      }
+    }
+    setLabelModal({ thread: t, baseLabels });
+  };
+
+  const toggleThreadLabel = async (t: ThreadRef, l: Label, apply: boolean) => {
+    const prevOv = overrides()[t.threadId];
+    const added = new Set(prevOv?.addedLabels ?? []);
+    const removed = new Set(prevOv?.removedLabels ?? []);
+    if (apply) {
+      added.add(l.id);
+      removed.delete(l.id);
+    } else {
+      added.delete(l.id);
+      removed.add(l.id);
+    }
+    const change: Override = {
+      addedLabels: [...added],
+      removedLabels: [...removed],
+      ...(label() === l.id && !apply ? { removedFromLabel: l.id } : {}),
+      ...(label() === l.id && apply ? { removedFromLabel: undefined } : {}),
+    };
+    const ok = await modify(t, change, apply ? [l.id] : [], apply ? [] : [l.id]);
+    if (ok) {
+      setLabelModal((cur) => {
+        if (!cur || cur.thread.threadId !== t.threadId) return cur;
+        const nextBase = apply
+          ? cur.baseLabels.includes(l.id) ? cur.baseLabels : [...cur.baseLabels, l.id]
+          : cur.baseLabels.filter((id) => id !== l.id);
+        return { ...cur, baseLabels: nextBase };
+      });
+      void refetchLabels();
+      snack(apply ? `Labeled "${l.name}"` : `Removed "${l.name}"`);
+    }
+  };
+
+  const createAndRefreshLabel = async (t: ThreadRef, name: string): Promise<Label | null> => {
+    try {
+      const created = await api.createLabel(name, t.accountId ?? accountView());
+      await refetchLabels();
+      return created;
+    } catch (e) {
+      snack((e as Error).message);
+      return null;
+    }
+  };
+
   const actions: RowActions = {
     get archive() {
-      return inInbox() ? archive : undefined;
+      return inInbox() || inUserLabel() ? archive : undefined;
     },
+    get archiveTitle() {
+      return inUserLabel() ? `Remove "${activeUserLabelName()}"` : "Archive";
+    },
+    get untrash() {
+      return label() === "TRASH" ? restoreToInbox : undefined;
+    },
+    get notSpam() {
+      return label() === "SPAM" ? notSpam : undefined;
+    },
+    labelPicker: (t) => void openLabelPicker(t),
     trash,
     markSpam,
     toggleRead: (t) => setRead(t, t.unread),
@@ -1093,10 +1281,31 @@ export default function App() {
       },
       refresh: () => void api.syncNow(),
       toggleHelp: () => setHelp((h) => !h),
-      archive: withCurrent((t) => (inInbox() ? archive(t) : snack("Archive works from the Inbox"))),
+      archive: withCurrent((t) => (inInbox() || inUserLabel() ? archive(t) : snack("Archive works from the Inbox or a label"))),
       trash: withCurrent(trash),
       markSpam: withCurrent(markSpam),
       star: withCurrent(toggleStar),
+      labelPicker: withCurrent((t) => void openLabelPicker(t)),
+      switchAccount: (n) => {
+        const list = accounts();
+        if (list.length === 0) return;
+        if (n === 0) {
+          batch(() => {
+            setAccountView(null);
+            setSelected(null);
+          });
+          snack("Showing all inboxes");
+          return;
+        }
+        const acct = list[n - 1];
+        if (acct) {
+          batch(() => {
+            setAccountView(acct.id);
+            setSelected(null);
+          });
+          snack(`Switched to ${acct.displayName || acct.email}`);
+        }
+      },
       markRead: () => selectionCount() ? void markSelected(true) : withCurrent((t) => setRead(t, true))(),
       markUnread: () => selectionCount() ? void markSelected(false) : withCurrent((t) => setRead(t, false))(),
       settings: () => setSettings(true),
@@ -1212,7 +1421,10 @@ export default function App() {
     const t = current();
     const add = (c: Omit<Command, "id"> & { id?: string }) => cmds.push({ id: c.id ?? `${c.group}:${c.title}`, ...c });
     if (t) {
-      if (inInbox()) add({ group: "Conversation", title: "Archive", icon: "archive", keys: "e", run: () => archive(t) });
+      if (label() === "TRASH") add({ group: "Conversation", title: "Move to Inbox", icon: "unarchive", run: () => restoreToInbox(t) });
+      else if (label() === "SPAM") add({ group: "Conversation", title: "Not spam", icon: "checkCircle", run: () => notSpam(t) });
+      else if (inInbox() || inUserLabel()) add({ group: "Conversation", title: inUserLabel() ? `Remove "${activeUserLabelName()}"` : "Archive", icon: "archive", keys: "e", run: () => archive(t) });
+      add({ group: "Conversation", title: "Apply labels", icon: "label", keys: "l", words: "label tag move", run: () => void openLabelPicker(t) });
       add({ group: "Conversation", title: t.starred ? "Remove star" : "Star", icon: "star", keys: "s", run: () => toggleStar(t) });
       add({ group: "Conversation", title: t.unread ? "Mark as read" : "Mark as unread", icon: t.unread ? "markRead" : "markUnread", keys: t.unread ? "Shift+I" : "Shift+U", run: () => setRead(t, t.unread) });
       const code = [...messages()].reverse().find((m) => m.otpCode)?.otpCode;
@@ -1241,8 +1453,18 @@ export default function App() {
     for (const l of labels())
       if (l.kind === "user") add({ group: "Go to", title: labelName(l.id, l.name), icon: "label", hint: "Label", words: "label", run: () => goto(l.id) });
     if (accounts().length > 1) {
-      add({ group: "Accounts", title: "All inboxes", icon: "allInbox", words: "unified switch", run: () => batch(() => (setAccountView(null), setSelected(null))) });
-      for (const a of accounts()) add({ group: "Accounts", title: a.email, icon: "person", hint: a.unread ? `${a.unread} unread` : undefined, words: "switch account", run: () => batch(() => (setAccountView(a.id), setSelected(null))) });
+      add({ group: "Accounts", title: "All inboxes", icon: "allInbox", keys: "Ctrl+0", words: "unified switch", run: () => batch(() => (setAccountView(null), setSelected(null))) });
+      accounts().forEach((a, idx) =>
+        add({
+          group: "Accounts",
+          title: a.email,
+          icon: "person",
+          keys: idx < 9 ? `Ctrl+${idx + 1}` : undefined,
+          hint: a.unread ? `${a.unread} unread` : undefined,
+          words: "switch account",
+          run: () => batch(() => (setAccountView(a.id), setSelected(null))),
+        }),
+      );
     }
     add({ group: "Accounts", title: "Add another account", icon: "add", words: "sign in google", run: () => setOnboarding({ mode: "add" }) });
     add({ group: "Actions", title: "Compose", icon: "pencil", keys: "c", words: "new write email message", run: () => newMessage() });
@@ -1404,10 +1626,14 @@ export default function App() {
               <SelectionToolbar
                 count={selectionCount()} all={!!selection().all && selection().exceptions.size === 0}
                 disabled={!selectionReady()} selecting={selectingAll()} busy={bulkBusy()} progress={bulkProgress()}
+                archiveLabel={inUserLabel() ? `Remove "${activeUserLabelName()}"` : undefined}
                 scope={selection().all
                   ? searching() && needsServer(searchQ()) ? `Selection covers loaded ${isDemo ? "demo" : "Gmail"} results only.` : "Selection includes matching mail saved on this PC, including unloaded rows. New arrivals are excluded."
                   : "Select all matching conversations saved on this PC, including unloaded rows"}
                 onSelectAll={() => void checkAll()} onClear={clearSelection} onRead={() => void markSelected(true)} onUnread={() => void markSelected(false)}
+                onArchive={inInbox() || inUserLabel() ? () => void bulkArchive() : undefined}
+                onStar={() => void bulkStar()}
+                onTrash={label() !== "TRASH" ? () => void bulkTrash() : undefined}
                 onStop={() => { stopBulk = true; setBulkProgress("Stopping after this batch…"); }}
               />
               <Show when={searching()}>
@@ -1459,6 +1685,7 @@ export default function App() {
                 viewKey={selectionScope()}
                 inInbox={inInbox()}
                 compactLayout={!!selected() && layout() === "right"}
+                accountColors={accountColors()}
                 onOpen={openThread}
                 onEndReached={loadMore}
                 onCopyCode={(c) => void copyCode(c)}
@@ -1504,13 +1731,28 @@ export default function App() {
                     if (id) void loadThread(id, true);
                   }}
                   onArchive={
-                    inInbox()
+                    inInbox() || inUserLabel()
                       ? () => {
                           const t = current();
                           if (t) archive(t);
                         }
                       : undefined
                   }
+                  archiveLabel={inUserLabel() ? `Remove "${activeUserLabelName()}"` : "Archive"}
+                  onRestoreInbox={
+                    label() === "TRASH"
+                      ? () => {
+                          const t = current();
+                          if (t) restoreToInbox(t);
+                        }
+                      : label() === "SPAM"
+                        ? () => {
+                            const t = current();
+                            if (t) notSpam(t);
+                          }
+                        : undefined
+                  }
+                  restoreLabel={label() === "SPAM" ? "Not spam" : "Move to Inbox"}
                   onTrash={() => {
                     const t = current();
                     if (t) trash(t);
@@ -1518,6 +1760,10 @@ export default function App() {
                   onSpam={() => {
                     const t = current();
                     if (t) markSpam(t);
+                  }}
+                  onLabels={() => {
+                    const t = current();
+                    if (t) void openLabelPicker(t);
                   }}
                   onToggleRead={() => {
                     const t = current();
@@ -1661,6 +1907,18 @@ export default function App() {
           }}
           onDismiss={() => setDemoToast(false)}
         />
+      </Show>
+      <Show when={labelModal()}>
+        {(modal) => (
+          <LabelPicker
+            subject={modal().thread.subject}
+            labels={labels()}
+            activeIds={modal().baseLabels}
+            onToggle={(l, apply) => toggleThreadLabel(modal().thread, l, apply)}
+            onCreate={(name) => createAndRefreshLabel(modal().thread, name)}
+            onClose={() => setLabelModal(null)}
+          />
+        )}
       </Show>
       <DialogHost />
       <SnackbarHost />

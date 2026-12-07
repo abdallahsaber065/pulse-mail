@@ -30,4 +30,26 @@ describe("demo mailbox", () => {
     expect(DEMO_COMPOSE.cc).toMatch(/\.example$/);
     expect(DEMO_COMPOSE.body).toMatch(/mock mailbox/i);
   });
+
+  it("supports creating labels, trashing/restoring, and multi-message threads", async () => {
+    const created = (await handle("create_label", { name: "Sprint" })) as Label;
+    expect(created.name).toBe("Sprint");
+    expect(created.id).toMatch(/^Label_/);
+
+    await handle("modify_thread", { threadId: "t0", add: [created.id], remove: [] });
+    const inSprint = (await handle("list_threads", { labelId: created.id })) as ThreadRow[];
+    expect(inSprint.some((t) => t.threadId === "t0")).toBe(true);
+
+    // Move to TRASH and restore to INBOX
+    await handle("modify_thread", { threadId: "t0", add: ["TRASH"], remove: ["INBOX"] });
+    const trashed = (await handle("list_threads", { labelId: "TRASH" })) as ThreadRow[];
+    expect(trashed.some((t) => t.threadId === "t0")).toBe(true);
+    await handle("modify_thread", { threadId: "t0", add: ["INBOX"], remove: ["TRASH"] });
+    const inbox = (await handle("list_threads", { labelId: "INBOX" })) as ThreadRow[];
+    expect(inbox.some((t) => t.threadId === "t0")).toBe(true);
+
+    // Jules Park (t3) has 3 messages
+    const jules = (await handle("get_thread", { threadId: "t3" })) as { id: string }[];
+    expect(jules.length).toBe(3);
+  });
 });

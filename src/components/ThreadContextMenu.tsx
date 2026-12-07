@@ -146,33 +146,63 @@ export default function ThreadContextMenu(p: Props) {
         onClick={(t) => p.actions.toggleImportant(t)}
       />
 
+      {/* Labels */}
+      <Show when={p.actions.labelPicker}>
+        <MenuItem
+          icon="label"
+          label="Labels…"
+          shortcut="l"
+          onClick={(t) => p.actions.labelPicker!(t)}
+        />
+      </Show>
+
+      {/* Move to Inbox / Not spam */}
+      <Show when={p.actions.untrash}>
+        <MenuItem
+          icon="unarchive"
+          label="Move to Inbox"
+          onClick={(t) => p.actions.untrash!(t)}
+        />
+      </Show>
+      <Show when={p.actions.notSpam}>
+        <MenuItem
+          icon="checkCircle"
+          label="Not spam"
+          onClick={(t) => p.actions.notSpam!(t)}
+        />
+      </Show>
+
       {/* Archive */}
       <Show when={p.actions.archive}>
         <MenuItem
           icon="archive"
-          label="Archive"
+          label={p.actions.archiveTitle ?? "Archive"}
           shortcut="e"
           onClick={(t) => p.actions.archive!(t)}
         />
       </Show>
 
       {/* Trash */}
-      <MenuItem
-        icon="trash"
-        label="Move to trash"
-        shortcut="#"
-        danger
-        onClick={(t) => p.actions.trash(t)}
-      />
+      <Show when={!p.actions.untrash}>
+        <MenuItem
+          icon="trash"
+          label="Move to trash"
+          shortcut="#"
+          danger
+          onClick={(t) => p.actions.trash(t)}
+        />
+      </Show>
 
       {/* Spam */}
-      <MenuItem
-        icon="spam"
-        label="Report spam"
-        shortcut="!"
-        danger
-        onClick={(t) => p.actions.markSpam(t)}
-      />
+      <Show when={!p.actions.notSpam}>
+        <MenuItem
+          icon="spam"
+          label="Report spam"
+          shortcut="!"
+          danger
+          onClick={(t) => p.actions.markSpam(t)}
+        />
+      </Show>
 
       {/* Move to Category */}
       <Show when={p.actions.moveToCategory}>

@@ -8,6 +8,10 @@ import type { Category, ThreadRow } from "../lib/types";
 
 export interface RowActions {
   archive?(t: ThreadRow): void;
+  archiveTitle?: string;
+  untrash?(t: ThreadRow): void;
+  notSpam?(t: ThreadRow): void;
+  labelPicker?(t: ThreadRow): void;
   trash(t: ThreadRow): void;
   markSpam(t: ThreadRow): void;
   toggleRead(t: ThreadRow): void;
@@ -163,10 +167,18 @@ export default function ThreadList(p: Props) {
 
   const HoverTray = (h: { t: ThreadRow }) => (
     <div class="pointer-events-none absolute right-2 top-1/2 z-20 hidden -translate-y-1/2 items-center gap-0.5 rounded-full border border-divider/80 bg-surface/95 py-0.5 pl-1.5 pr-1 shadow-md backdrop-blur-xs group-hover:pointer-events-auto group-hover:flex dark:bg-surface-high/95">
-      <Show when={p.actions.archive}>
-        <ActionBtn icon="archive" title="Archive (e)" onClick={() => p.actions.archive!(h.t)} />
+      <Show when={p.actions.untrash}>
+        <ActionBtn icon="unarchive" title="Move to Inbox" onClick={() => p.actions.untrash!(h.t)} />
       </Show>
-      <ActionBtn icon="trash" title="Move to trash (#)" onClick={() => p.actions.trash(h.t)} />
+      <Show when={p.actions.notSpam}>
+        <ActionBtn icon="checkCircle" title="Not spam" onClick={() => p.actions.notSpam!(h.t)} />
+      </Show>
+      <Show when={p.actions.archive}>
+        <ActionBtn icon="archive" title={p.actions.archiveTitle ?? "Archive (e)"} onClick={() => p.actions.archive!(h.t)} />
+      </Show>
+      <Show when={!p.actions.untrash}>
+        <ActionBtn icon="trash" title="Move to trash (#)" onClick={() => p.actions.trash(h.t)} />
+      </Show>
       <ActionBtn
         icon={h.t.unread ? "markRead" : "markUnread"}
         title={h.t.unread ? "Mark as read (Shift+I)" : "Mark as unread (Shift+U)"}

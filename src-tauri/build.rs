@@ -24,6 +24,7 @@ const COMMANDS: &[&str] = &[
     "set_autostart",
     "load_thread",
     "modify_thread",
+    "create_label",
     "compact_cache",
     "evict_cache",
     "rebuild_search_index",

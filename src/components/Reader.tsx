@@ -1,12 +1,11 @@
 import { createEffect, createSignal, For, Index, on, Show } from "solid-js";
 import { api } from "../lib/api";
-import { formatSize } from "../lib/format";
+import { formatSize, fullDate, labelName, listDate } from "../lib/format";
 import Icon, { type IconName } from "./Icon";
 import Avatar from "./Avatar";
 import EmailFrame from "./EmailFrame";
 import AttachmentPreview from "./AttachmentPreview";
 import Popover from "./ui/Popover";
-import { fullDate, labelName } from "../lib/format";
 import { theme } from "../lib/theme";
 import type { Attachment, Category, Label, Message, RenderedMessage } from "../lib/types";
 
@@ -26,8 +25,12 @@ interface Props {
   /** "Not a code" was pressed (the code is cleared; reload the thread). */
   onOtpChanged?(): void;
   onArchive?(): void;
+  archiveLabel?: string;
+  onRestoreInbox?(): void;
+  restoreLabel?: string;
   onTrash?(): void;
   onSpam?(): void;
+  onLabels?(): void;
   onToggleRead(): void;
   onToggleStar(): void;
   onToggleImportant?(): void;
@@ -83,11 +86,32 @@ export default function Reader(p: Props) {
   const [version, setVersion] = createSignal(0);
   const [copied, setCopied] = createSignal(false);
   const [catMenuOpen, setCatMenuOpen] = createSignal(false);
+  const [expandedMap, setExpandedMap] = createSignal<Record<string, boolean>>({});
   const [quickReplyOpen, setQuickReplyOpen] = createSignal(false);
   const [quickReplyText, setQuickReplyText] = createSignal("");
   const [quickReplyMode, setQuickReplyMode] = createSignal<"reply" | "reply_all">("reply");
   const [quickSending, setQuickSending] = createSignal(false);
   const [preview, setPreview] = createSignal<{ message: Message; attachment: Attachment } | null>(null);
+
+  createEffect(
+    on(
+      () => p.messages[0]?.threadId,
+      () => setExpandedMap({}),
+    ),
+  );
+
+  const isMsgExpanded = (m: Message, idx: number) =>
+    p.messages.length < 2 || (expandedMap()[m.id] ?? (m.unread || idx === p.messages.length - 1));
+
+  const allExpanded = () =>
+    p.messages.length >= 2 && p.messages.every((m, idx) => isMsgExpanded(m, idx));
+
+  const toggleAllMessages = () => {
+    const target = !allExpanded();
+    const next: Record<string, boolean> = {};
+    for (const m of p.messages) next[m.id] = target;
+    setExpandedMap(next);
+  };
 
   createEffect(() => {
     const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
@@ -207,13 +231,23 @@ export default function Reader(p: Props) {
         <div class="no-print sticky top-0 z-10 flex h-12 items-center gap-1 border-b border-divider bg-surface px-2">
           <Btn icon="back" title="Back to list (u)" onClick={p.onBack} />
           <div class="mx-1 h-5 w-px bg-divider" />
-          <Show when={p.onArchive}>
-            <Btn icon="archive" title="Archive (e)" onClick={() => p.onArchive!()} />
+          <Show when={p.onRestoreInbox}>
+            <button
+              type="button"
+              class="flex h-8 items-center gap-1.5 rounded-full bg-surface-container px-3 text-xs font-medium text-primary hover:bg-primary/10 transition-colors"
+              onClick={() => p.onRestoreInbox!()}
+            >
+              <Icon name={p.restoreLabel === "Not spam" ? "checkCircle" : "unarchive"} size={16} />
+              <span>{p.restoreLabel ?? "Move to Inbox"}</span>
+            </button>
           </Show>
-          <Show when={p.onTrash}>
+          <Show when={p.onArchive}>
+            <Btn icon="archive" title={`${p.archiveLabel ?? "Archive"} (e)`} onClick={() => p.onArchive!()} />
+          </Show>
+          <Show when={p.onTrash && p.restoreLabel !== "Move to Inbox"}>
             <Btn icon="trash" title="Move to trash (#)" onClick={() => p.onTrash!()} />
           </Show>
-          <Show when={p.onSpam}>
+          <Show when={p.onSpam && p.restoreLabel !== "Not spam"}>
             <Btn icon="spam" title="Report spam (!)" onClick={() => p.onSpam!()} />
           </Show>
           <Btn
@@ -229,6 +263,9 @@ export default function Reader(p: Props) {
               onClick={p.onToggleImportant!}
               active={important()}
             />
+          </Show>
+          <Show when={p.onLabels}>
+            <Btn icon="label" title="Apply labels (l)" onClick={() => p.onLabels!()} />
           </Show>
           <Show when={p.onMoveCategory}>
             <div class="mx-1 h-5 w-px bg-divider" />
@@ -295,7 +332,16 @@ export default function Reader(p: Props) {
             </div>
           </Show>
           <div class="ml-auto flex items-center gap-1">
-            <span class="pr-2 text-xs text-faint">{p.messages.length > 1 ? `${p.messages.length} messages` : ""}</span>
+            <Show when={p.messages.length > 1}>
+              <button
+                type="button"
+                class="rounded-full px-2.5 py-1 text-xs font-medium text-muted hover:bg-hover hover:text-text transition-colors"
+                onClick={toggleAllMessages}
+              >
+                {allExpanded() ? "Collapse all" : "Expand all"}
+              </button>
+              <span class="pr-2 text-xs text-faint">{p.messages.length} messages</span>
+            </Show>
             <Show when={theme.isDark()}>
               <Btn
                 icon={p.emailDark === "smart" ? "contrast" : "lightMode"}
@@ -391,151 +437,192 @@ export default function Reader(p: Props) {
           </Show>
 
           <Index each={p.messages}>
-            {(m) => {
+            {(m, idx) => {
               const r = () => info()[m().id];
               const hidden = () => (r()?.remoteImages ?? 0) > 0 && (r()?.imagesShown ?? 0) === 0 && !imagesFor().has(m().id);
+              const expanded = () => isMsgExpanded(m(), idx);
               return (
-                <article class="mb-6">
-                  <div class="mb-3 flex items-start gap-3">
-                    <Avatar name={m().fromName} email={m().fromEmail} />
-                    <div class="min-w-0 flex-1">
-                      <div class="flex items-center gap-2">
-                        <div class="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                          <span class="selectable truncate font-semibold text-text" dir="auto">{m().fromName || m().fromEmail}</span>
-                          <span class="selectable truncate text-xs text-muted">&lt;{m().fromEmail}&gt;</span>
-                        </div>
-                        <span class="shrink-0 whitespace-nowrap text-xs text-muted">{fullDate(m().internalDate)}</span>
-                        <span class="no-print -my-2 flex shrink-0 items-center">
-                          <Btn icon="reply" title="Reply (r)" onClick={() => p.onCompose(m(), "reply")} />
-                          <Btn icon="forward" title="Forward (f)" onClick={() => p.onCompose(m(), "forward")} />
+                <article class="mb-4">
+                  <Show
+                    when={expanded()}
+                    fallback={
+                      <button
+                        type="button"
+                        class="flex w-full items-center gap-3 rounded-xl border border-divider/70 bg-surface-container/40 px-3 py-2.5 text-left transition-colors hover:bg-surface-container"
+                        aria-expanded={false}
+                        onClick={() => setExpandedMap((prev) => ({ ...prev, [m().id]: true }))}
+                      >
+                        <Avatar name={m().fromName} email={m().fromEmail} />
+                        <span class="shrink-0 truncate max-w-[160px] text-sm font-semibold text-text" dir="auto">
+                          {m().fromName || m().fromEmail}
                         </span>
-                      </div>
-                      <div class="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted">
-                        <span class="min-w-0 flex-1 truncate">
-                          to {m().toList || "me"}
-                          <Show when={m().ccList}>, cc {m().ccList}</Show>
+                        <span class="min-w-0 flex-1 truncate text-xs text-muted" dir="auto">
+                          {m().snippet}
                         </span>
-                        <Show when={unsubLink(m().listUnsubscribe)}>
-                          {(href) => (
-                            <button
-                              class="no-print shrink-0 rounded-full border border-outline px-2.5 py-0.5 text-[11px] font-medium text-muted hover:bg-hover hover:text-text"
-                              title="Open this sender's unsubscribe link (in your browser, or as a pre-filled email)"
-                              onClick={() => p.onLink(href(), "Unsubscribe")}
-                            >
-                              Unsubscribe
-                            </button>
-                          )}
+                        <Show when={m().hasAttachments}>
+                          <Icon name="attach" size={14} class="shrink-0 text-faint" />
                         </Show>
-                      </div>
-                    </div>
-                  </div>
-                  <div class="no-print ml-14 mb-3">
-                    <Show when={hidden() || (r()?.trackers ?? 0) > 0}>
-                      <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-surface-container/80 border border-divider/40 px-3.5 py-2 text-xs text-muted">
-                        <div class="flex items-center gap-2.5 min-w-0">
-                          <Show when={hidden()} fallback={<Icon name="shield" size={15} class="text-secondary shrink-0" />}>
-                            <Icon name="image" size={15} class="text-muted shrink-0" />
-                          </Show>
-                          <span class="truncate">
-                            {hidden()
-                              ? "Remote images hidden to protect privacy"
-                              : `${r()!.trackers === 1 ? "1 tracking pixel" : `${r()!.trackers} tracking pixels`} blocked`}
+                        <span class="shrink-0 whitespace-nowrap text-xs text-faint">
+                          {listDate(m().internalDate)}
+                        </span>
+                      </button>
+                    }
+                  >
+                    <div class="mb-3 flex items-start gap-3">
+                      <Avatar name={m().fromName} email={m().fromEmail} />
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center gap-2">
+                          <div
+                            class={`flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 ${p.messages.length >= 2 ? "cursor-pointer" : ""}`}
+                            onClick={() => {
+                              if (p.messages.length >= 2) {
+                                setExpandedMap((prev) => ({ ...prev, [m().id]: false }));
+                              }
+                            }}
+                          >
+                            <span class="selectable truncate font-semibold text-text" dir="auto">{m().fromName || m().fromEmail}</span>
+                            <span class="selectable truncate text-xs text-muted">&lt;{m().fromEmail}&gt;</span>
+                          </div>
+                          <span class="shrink-0 whitespace-nowrap text-xs text-muted">{fullDate(m().internalDate)}</span>
+                          <span class="no-print -my-2 flex shrink-0 items-center">
+                            <Show when={p.messages.length >= 2}>
+                              <Btn
+                                icon="chevronDown"
+                                title="Collapse message"
+                                onClick={() => setExpandedMap((prev) => ({ ...prev, [m().id]: false }))}
+                              />
+                            </Show>
+                            <Btn icon="reply" title="Reply (r)" onClick={() => p.onCompose(m(), "reply")} />
+                            <Btn icon="forward" title="Forward (f)" onClick={() => p.onCompose(m(), "forward")} />
                           </span>
                         </div>
-                        <div class="flex items-center gap-3 shrink-0">
-                          <Show when={hidden()}>
-                            <button class="font-medium text-primary hover:underline" onClick={() => showImages(m().id)}>
-                              Show images
-                            </button>
-                            <Show when={m().fromEmail}>
-                              <button class="hidden sm:inline font-medium text-primary/80 hover:text-primary hover:underline" onClick={() => void alwaysShow(m())}>
-                                Always show
+                        <div class="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted">
+                          <span class="min-w-0 flex-1 truncate">
+                            to {m().toList || "me"}
+                            <Show when={m().ccList}>, cc {m().ccList}</Show>
+                          </span>
+                          <Show when={unsubLink(m().listUnsubscribe)}>
+                            {(href) => (
+                              <button
+                                class="no-print shrink-0 rounded-full border border-outline px-2.5 py-0.5 text-[11px] font-medium text-muted hover:bg-hover hover:text-text"
+                                title="Open this sender's unsubscribe link (in your browser, or as a pre-filled email)"
+                                onClick={() => p.onLink(href(), "Unsubscribe")}
+                              >
+                                Unsubscribe
                               </button>
-                            </Show>
-                          </Show>
-                          <Show when={(r()?.trackers ?? 0) > 0 && hidden()}>
-                            <span
-                              class="inline-flex items-center gap-1.5 rounded-full bg-secondary-container/80 px-2.5 py-0.5 text-[11px] font-medium text-on-secondary-container"
-                              title="Tracking pixels tell the sender when you open a message. Pulse Mail never loads them."
-                            >
-                              <Icon name="shield" size={12} />
-                              {r()!.trackers === 1 ? "Blocked a tracker" : `Blocked ${r()!.trackers} trackers`}
-                            </span>
+                            )}
                           </Show>
                         </div>
                       </div>
-                    </Show>
-                  </div>
-                  <div class="pl-14">
-                    <Show
-                      when={m().bodyLoaded}
-                      fallback={
-                        <>
-                          <p class="selectable mb-2 text-sm text-muted" dir="auto">{m().snippet}</p>
-                          <Show when={p.error} fallback={<BodySkeleton />}>
-                            <div class="flex items-center gap-3 rounded-xl bg-danger-container px-4 py-3 text-sm text-on-danger-container" role="alert">
-                              <Icon name="error" size={18} />
-                              <span class="flex-1">Couldn't load this message. {p.error}</span>
-                              <button class="rounded-full px-3 py-1 font-medium text-primary hover:bg-hover" onClick={p.onRetry}>
-                                Retry
+                    </div>
+                    <div class="no-print ml-14 mb-3">
+                      <Show when={hidden() || (r()?.trackers ?? 0) > 0}>
+                        <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-surface-container/80 border border-divider/40 px-3.5 py-2 text-xs text-muted">
+                          <div class="flex items-center gap-2.5 min-w-0">
+                            <Show when={hidden()} fallback={<Icon name="shield" size={15} class="text-secondary shrink-0" />}>
+                              <Icon name="image" size={15} class="text-muted shrink-0" />
+                            </Show>
+                            <span class="truncate">
+                              {hidden()
+                                ? "Remote images hidden to protect privacy"
+                                : `${r()!.trackers === 1 ? "1 tracking pixel" : `${r()!.trackers} tracking pixels`} blocked`}
+                            </span>
+                          </div>
+                          <div class="flex items-center gap-3 shrink-0">
+                            <Show when={hidden()}>
+                              <button class="font-medium text-primary hover:underline" onClick={() => showImages(m().id)}>
+                                Show images
                               </button>
-                            </div>
-                          </Show>
-                        </>
-                      }
-                    >
-                      <EmailFrame
-                        messageId={m().id}
-                        accountId={p.accountId}
-                        dark={theme.isDark()}
-                        showImages={imagesFor().has(m().id)}
-                        version={version() + (p.emailDark === "smart" ? 0 : 100000)}
-                        onRendered={(x) => setInfo((o) => ({ ...o, [m().id]: x }))}
-                        onLink={p.onLink}
-                      />
-                    </Show>
-                    <Show when={m().attachments.length > 0}>
-                      <div class="mt-4 flex flex-wrap gap-2" aria-label="Attachments">
-                        <For each={m().attachments}>
-                          {(a) => (
-                            <div
-                              class="group flex w-60 items-center gap-2 rounded-xl border border-divider bg-surface-dim px-3 py-2 text-sm cursor-pointer hover:border-primary/50 hover:bg-surface hover:shadow-xs transition-all"
-                              title={`Preview ${a.filename}`}
-                              onClick={() => setPreview({ message: m(), attachment: a })}
-                            >
-                              <Icon name={fileIcon(a)} size={20} class="shrink-0 text-muted group-hover:text-primary transition-colors" />
-                              <div class="min-w-0 flex-1">
-                                <div class="selectable truncate font-medium text-text group-hover:text-primary transition-colors" title={a.filename} dir="auto">{a.filename}</div>
-                                <div class="text-xs text-faint">{formatSize(a.size)}</div>
+                              <Show when={m().fromEmail}>
+                                <button class="hidden sm:inline font-medium text-primary/80 hover:text-primary hover:underline" onClick={() => void alwaysShow(m())}>
+                                  Always show
+                                </button>
+                              </Show>
+                            </Show>
+                            <Show when={(r()?.trackers ?? 0) > 0 && hidden()}>
+                              <span
+                                class="inline-flex items-center gap-1.5 rounded-full bg-secondary-container/80 px-2.5 py-0.5 text-[11px] font-medium text-on-secondary-container"
+                                title="Tracking pixels tell the sender when you open a message. Pulse Mail never loads them."
+                              >
+                                <Icon name="shield" size={12} />
+                                {r()!.trackers === 1 ? "Blocked a tracker" : `Blocked ${r()!.trackers} trackers`}
+                              </span>
+                            </Show>
+                          </div>
+                        </div>
+                      </Show>
+                    </div>
+                    <div class="pl-14 pb-2">
+                      <Show
+                        when={m().bodyLoaded}
+                        fallback={
+                          <>
+                            <p class="selectable mb-2 text-sm text-muted" dir="auto">{m().snippet}</p>
+                            <Show when={p.error} fallback={<BodySkeleton />}>
+                              <div class="flex items-center gap-3 rounded-xl bg-danger-container px-4 py-3 text-sm text-on-danger-container" role="alert">
+                                <Icon name="error" size={18} />
+                                <span class="flex-1">Couldn't load this message. {p.error}</span>
+                                <button class="rounded-full px-3 py-1 font-medium text-primary hover:bg-hover" onClick={p.onRetry}>
+                                  Retry
+                                </button>
                               </div>
-                              <button
-                                class="no-print grid size-8 place-items-center rounded-full text-muted hover:bg-hover hover:text-text transition-colors"
-                                title="Open in system default app"
-                                aria-label={`Open ${a.filename}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  p.onAttachment(m(), a, true);
-                                }}
+                            </Show>
+                          </>
+                        }
+                      >
+                        <EmailFrame
+                          messageId={m().id}
+                          accountId={p.accountId}
+                          dark={theme.isDark()}
+                          showImages={imagesFor().has(m().id)}
+                          version={version() + (p.emailDark === "smart" ? 0 : 100000)}
+                          onRendered={(x) => setInfo((o) => ({ ...o, [m().id]: x }))}
+                          onLink={p.onLink}
+                        />
+                      </Show>
+                      <Show when={m().attachments.length > 0}>
+                        <div class="mt-4 flex flex-wrap gap-2" aria-label="Attachments">
+                          <For each={m().attachments}>
+                            {(a) => (
+                              <div
+                                class="group flex w-60 items-center gap-2 rounded-xl border border-divider bg-surface-dim px-3 py-2 text-sm cursor-pointer hover:border-primary/50 hover:bg-surface hover:shadow-xs transition-all"
+                                title={`Preview ${a.filename}`}
+                                onClick={() => setPreview({ message: m(), attachment: a })}
                               >
-                                <Icon name="openExternal" size={17} />
-                              </button>
-                              <button
-                                class="no-print grid size-8 place-items-center rounded-full text-muted hover:bg-hover hover:text-text transition-colors"
-                                title="Save to Downloads"
-                                aria-label={`Save ${a.filename}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  p.onAttachment(m(), a, false);
-                                }}
-                              >
-                                <Icon name="download" size={17} />
-                              </button>
-                            </div>
-                          )}
-                        </For>
-                      </div>
-                    </Show>
-                  </div>
+                                <Icon name={fileIcon(a)} size={20} class="shrink-0 text-muted group-hover:text-primary transition-colors" />
+                                <div class="min-w-0 flex-1">
+                                  <div class="selectable truncate font-medium text-text group-hover:text-primary transition-colors" title={a.filename} dir="auto">{a.filename}</div>
+                                  <div class="text-xs text-faint">{formatSize(a.size)}</div>
+                                </div>
+                                <button
+                                  class="no-print grid size-8 place-items-center rounded-full text-muted hover:bg-hover hover:text-text transition-colors"
+                                  title="Open in system default app"
+                                  aria-label={`Open ${a.filename}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    p.onAttachment(m(), a, true);
+                                  }}
+                                >
+                                  <Icon name="openExternal" size={17} />
+                                </button>
+                                <button
+                                  class="no-print grid size-8 place-items-center rounded-full text-muted hover:bg-hover hover:text-text transition-colors"
+                                  title="Save to Downloads"
+                                  aria-label={`Save ${a.filename}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    p.onAttachment(m(), a, false);
+                                  }}
+                                >
+                                  <Icon name="download" size={17} />
+                                </button>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+                    </div>
+                  </Show>
                 </article>
               );
             }}

@@ -82,6 +82,7 @@ export const api = {
   },
   unstageAttachment: (id: string) => call<void>("unstage_attachment", { id }),
   labels: (accountId: Acct = null) => call<Label[]>("list_labels", { accountId }),
+  createLabel: (name: string, accountId: Acct = null) => call<Label>("create_label", { name, accountId }),
   threads: (labelId: string, limit = 200, offset = 0, accountId: Acct = null, category: Category | null = null) =>
     call<ThreadRow[]>("list_threads", { labelId, limit, offset, accountId, category }),
   categoryCounts: (accountId: Acct = null) => call<CategoryCount[]>("category_counts", { accountId }),

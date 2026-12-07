@@ -18,6 +18,8 @@ export interface ShortcutHandlers {
   star(): void;
   markRead(): void;
   markUnread(): void;
+  labelPicker?(): void;
+  switchAccount?(index: number): void;
   settings(): void;
 }
 
@@ -85,9 +87,15 @@ export function installShortcuts(h: ShortcutHandlers): () => void {
       if (e.key === "Escape") target!.blur();
       return;
     }
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-    // A dialog, sheet or popover owns the keyboard while open.
     if (document.querySelector('[aria-modal="true"]')) return;
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key >= "0" && e.key <= "9") {
+      if (h.switchAccount) {
+        e.preventDefault();
+        h.switchAccount(Number(e.key));
+      }
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
 
     if (pendingG && Date.now() - pendingG < 1200 && GOTO[e.key]) {
       pendingG = 0;
@@ -115,6 +123,7 @@ export function installShortcuts(h: ShortcutHandlers): () => void {
       case "#": h.trash?.(); break;
       case "!": h.markSpam?.(); break;
       case "s": h.star(); break;
+      case "l": h.labelPicker?.(); break;
       case "I": h.markRead(); break;
       case "U": h.markUnread(); break;
       case ",": h.settings(); break;

@@ -339,6 +339,7 @@ pub fn run() {
             commands::set_autostart,
             commands::load_thread,
             commands::modify_thread,
+            commands::create_label,
             commands::compact_cache,
             commands::evict_cache,
             commands::rebuild_search_index,

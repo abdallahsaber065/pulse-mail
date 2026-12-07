@@ -176,23 +176,39 @@ function labelsOf(t: ThreadRow): string[] {
   return extraLabels[t.threadId] ?? ["INBOX"];
 }
 
+const customLabels: { id: string; name: string }[] = [
+  { id: "Label_1", name: "Clients" },
+  { id: "Label_2", name: "Receipts" },
+];
+let nextCustomLabelId = 3;
+
 function countLabel(id: string): { unread: number; total: number } {
-  const ts = threads.filter((t) => labelsOf(t).includes(id) || (id === "STARRED" && t.starred));
+  const ts = threads.filter((t) => {
+    const ls = labelsOf(t);
+    const trashed = ls.includes("TRASH") || ls.includes("SPAM");
+    if (id === "TRASH" || id === "SPAM") return ls.includes(id);
+    if (trashed) return false;
+    return ls.includes(id) || (id === "STARRED" && t.starred);
+  });
   return { unread: ts.filter((t) => t.unread).length, total: ts.length };
 }
 
 function labels(): Label[] {
   const inbox = countLabel("INBOX");
   const starred = countLabel("STARRED");
-  const clients = countLabel("Label_1");
-  const receipts = countLabel("Label_2");
+  const trash = countLabel("TRASH");
+  const spam = countLabel("SPAM");
   return [
     { id: "INBOX", name: "INBOX", kind: "system", unread: inbox.unread, total: inbox.total },
     { id: "STARRED", name: "STARRED", kind: "system", unread: starred.unread, total: starred.total },
     { id: "SENT", name: "SENT", kind: "system", unread: 0, total: 0 },
     { id: "DRAFT", name: "DRAFT", kind: "system", unread: 0, total: 0 },
-    { id: "Label_1", name: "Clients", kind: "user", unread: clients.unread, total: clients.total },
-    { id: "Label_2", name: "Receipts", kind: "user", unread: receipts.unread, total: receipts.total },
+    { id: "SPAM", name: "SPAM", kind: "system", unread: spam.unread, total: spam.total },
+    { id: "TRASH", name: "TRASH", kind: "system", unread: trash.unread, total: trash.total },
+    ...customLabels.map((l) => {
+      const c = countLabel(l.id);
+      return { id: l.id, name: l.name, kind: "user" as const, unread: c.unread, total: c.total };
+    }),
   ];
 }
 
@@ -383,9 +399,13 @@ let selectedKeys: ThreadKey[] = [];
 let excludedKeys = new Set<string>();
 
 function inView(t: ThreadRow, labelId: string, category: unknown): boolean {
+  const ls = labelsOf(t);
+  const trashed = ls.includes("TRASH") || ls.includes("SPAM");
+  if (labelId === "TRASH" || labelId === "SPAM") return ls.includes(labelId);
+  if (trashed) return false;
   if (labelId === "STARRED") return t.starred;
-  if (labelId === "SENT" || labelId === "DRAFT" || labelId === "SPAM" || labelId === "TRASH") return false;
-  if (!labelsOf(t).includes(labelId)) return false;
+  if (labelId === "SENT" || labelId === "DRAFT") return false;
+  if (!ls.includes(labelId)) return false;
   if (category) return catOf(t) === category;
   return true;
 }
@@ -437,6 +457,15 @@ export async function handle(cmd: string, args?: Record<string, unknown>): Promi
     }
     case "list_labels":
       return labels();
+    case "create_label": {
+      const name = String(args?.name ?? "").trim();
+      if (!name) throw new Error("Enter a label name.");
+      const existing = customLabels.find((l) => l.name.toLowerCase() === name.toLowerCase());
+      if (existing) throw new Error("A label with that name already exists.");
+      const created = { id: `Label_${nextCustomLabelId++}`, name };
+      customLabels.push(created);
+      return { id: created.id, name: created.name, kind: "user", unread: 0, total: 0 };
+    }
     case "list_threads": {
       const matches = threads.filter((t) => inView(t, String(args?.labelId ?? "INBOX"), args?.category ?? null));
       const offset = Number(args?.offset ?? 0);
@@ -508,10 +537,12 @@ export async function handle(cmd: string, args?: Record<string, unknown>): Promi
         if (remove.includes("STARRED")) t.starred = false;
         if (add.includes("UNREAD")) t.unread = true;
         if (remove.includes("UNREAD")) t.unread = false;
-        if (remove.includes("INBOX")) {
-          extraLabels[t.threadId] = (extraLabels[t.threadId] ?? []).filter((l) => l !== "INBOX");
-          threads.splice(threads.indexOf(t), 1);
-        }
+        if (add.includes("IMPORTANT")) t.important = true;
+        if (remove.includes("IMPORTANT")) t.important = false;
+        const cur = new Set(extraLabels[t.threadId] ?? ["INBOX"]);
+        for (const l of remove) cur.delete(l);
+        for (const l of add) cur.add(l);
+        extraLabels[t.threadId] = [...cur];
       }
       return;
     }
