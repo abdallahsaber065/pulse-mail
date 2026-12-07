@@ -9,7 +9,8 @@ import Avatar from "./Avatar";
 import { snack } from "./Snackbar";
 import { phaseLabel, WINDOWS } from "../lib/accounts";
 import { formatSize } from "../lib/format";
-import type { Account, AccountSettings, AccountStorage, AppStatus, AttachMode, NotificationMode, PrefKey, Prefs, SyncWindow } from "../lib/types";
+import { downloadPercent } from "../lib/update";
+import type { Account, AccountSettings, AccountStorage, AppStatus, AttachMode, NotificationMode, PrefKey, Prefs, SyncWindow, UpdateState } from "../lib/types";
 
 interface Props {
   status: AppStatus;
@@ -27,6 +28,12 @@ interface Props {
   onAccountNotify(accountId: number, mode: NotificationMode): void;
   onPauseHistory(accountId: number, pause: boolean): void;
   onAccountSettings(accountId: number, settings: AccountSettings): void;
+  /** Live in-app update state & actions. */
+  update?: UpdateState | null;
+  onCheckUpdate?(): void;
+  onDownloadUpdate?(): void;
+  onInstallUpdate?(): void;
+  onOpenUpdateDialog?(): void;
   /** Demo/screenshot: open this account's page immediately. */
   initialAccountId?: number | null;
 }
@@ -388,25 +395,25 @@ function isWindows(): boolean {
 export default function SettingsPanel(p: Props & { onCacheUpdated?(): void }) {
   const [page, setPage] = createSignal<number | null>(p.initialAccountId ?? null);
   const [tab, setTab] = createSignal<SettingsTab>("all");
-  const [checkingUpdate, setCheckingUpdate] = createSignal(false);
   const [maintBusy, setMaintBusy] = createSignal<"" | "evict" | "compact" | "fts">("");
   const show = (t: SettingsTab) => tab() === "all" || tab() === t;
-  const checkForUpdates = async () => {
-    if (checkingUpdate()) return;
-    setCheckingUpdate(true);
-    try {
-      const r = await api.updateCheck();
-      if (!r) snack("You're on the latest version.");
-      else if (p.prefs.update_auto_download !== "1")
-        snack(`Update to ${r.version} is available.`, {
-          duration: 8000,
-          action: { label: "Install", run: () => void api.updateInstall().catch((e: Error) => snack(e.message)) },
-        });
-    } catch (e) {
-      snack((e as Error).message);
-    } finally {
-      setCheckingUpdate(false);
-    }
+  const upd = () => p.update ?? null;
+  const updPct = () => {
+    const u = upd();
+    return u ? downloadPercent(u.downloadedBytes, u.totalBytes) : null;
+  };
+  const updBusy = () => {
+    const ph = upd()?.phase;
+    return ph === "checking" || ph === "downloading" || ph === "installing";
+  };
+  const lastCheckedLabel = () => {
+    const ts = upd()?.lastCheckedAt;
+    if (!ts) return "Not checked yet this session";
+    const diffMin = Math.floor((Date.now() - ts) / 60_000);
+    if (diffMin < 1) return "Checked just now";
+    if (diffMin < 60) return `Checked ${diffMin} min ago`;
+    const diffHr = Math.floor(diffMin / 60);
+    return `Checked ${diffHr} hr ago`;
   };
   const runEvict = async () => {
     if (maintBusy()) return;
@@ -734,30 +741,164 @@ export default function SettingsPanel(p: Props & { onCacheUpdated?(): void }) {
           </Show>
 
           <Show when={show("system")}>
+            <Section title="Updates">
+              <div class="my-2 rounded-2xl border border-divider bg-surface-container/60 p-3.5">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-1.5 text-sm font-medium text-text">
+                      <span>Pulse Mail v{upd()?.currentVersion ?? p.status.version}</span>
+                      <Show when={upd()?.phase === "upToDate"}>
+                        <span class="inline-flex items-center gap-1 rounded-full bg-otp-container px-2 py-0.5 text-[11px] font-medium text-otp">
+                          <Icon name="checkCircle" size={12} /> Up to date
+                        </span>
+                      </Show>
+                      <Show when={upd()?.phase === "ready" && upd()?.version}>
+                        <span class="inline-flex items-center gap-1 rounded-full bg-primary px-2 py-0.5 text-[11px] font-medium text-on-primary">
+                          v{upd()!.version} ready
+                        </span>
+                      </Show>
+                      <Show when={upd()?.phase === "available" && upd()?.version}>
+                        <span class="inline-flex items-center gap-1 rounded-full bg-secondary-container px-2 py-0.5 text-[11px] font-medium text-on-secondary-container">
+                          v{upd()!.version} available
+                        </span>
+                      </Show>
+                    </div>
+                    <div class="mt-0.5 text-xs text-muted">{lastCheckedLabel()}</div>
+                  </div>
+                  <button
+                    type="button"
+                    class="flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-outline px-3 text-xs font-medium text-text hover:bg-hover disabled:opacity-50"
+                    disabled={updBusy()}
+                    onClick={() => p.onCheckUpdate?.()}
+                  >
+                    <Icon name="refresh" size={14} class={upd()?.phase === "checking" ? "animate-spin-slow" : ""} />
+                    {upd()?.phase === "checking" ? "Checking…" : "Check for updates"}
+                  </button>
+                </div>
+
+                <Show when={upd()?.phase === "downloading"}>
+                  <div class="mt-3 space-y-1.5">
+                    <div class="flex items-center justify-between text-xs">
+                      <span class="text-text">Downloading v{upd()!.version}…</span>
+                      <span class="tabular-nums text-muted">
+                        <Show when={updPct() !== null} fallback={formatSize(upd()!.downloadedBytes)}>
+                          {updPct()}% · {formatSize(upd()!.downloadedBytes)} / {formatSize(upd()!.totalBytes!)}
+                        </Show>
+                      </span>
+                    </div>
+                    <div class="h-1.5 w-full overflow-hidden rounded-full bg-divider">
+                      <div
+                        class="h-full rounded-full bg-primary transition-[width] duration-150"
+                        style={{ width: `${updPct() ?? 15}%` }}
+                      />
+                    </div>
+                  </div>
+                </Show>
+
+                <Show when={upd()?.phase === "available" && upd()?.version}>
+                  <div class="mt-3 flex flex-wrap items-center gap-2">
+                    <Show
+                      when={upd()!.canAutoInstall}
+                      fallback={
+                        <button
+                          type="button"
+                          class="flex h-8 items-center gap-1.5 rounded-full bg-primary px-3.5 text-xs font-medium text-on-primary hover:brightness-110"
+                          onClick={() => void api.openExternal(upd()!.releaseUrl ?? "https://github.com/abdallahsaber065/pulse-mail/releases/latest")}
+                        >
+                          <Icon name="openExternal" size={14} /> Open GitHub Releases
+                        </button>
+                      }
+                    >
+                      <button
+                        type="button"
+                        class="flex h-8 items-center gap-1.5 rounded-full bg-primary px-3.5 text-xs font-medium text-on-primary hover:brightness-110"
+                        onClick={() => p.onDownloadUpdate?.()}
+                      >
+                        <Icon name="download" size={15} /> Download update
+                      </button>
+                    </Show>
+                    <button
+                      type="button"
+                      class="h-8 rounded-full px-3 text-xs font-medium text-primary hover:bg-primary/10"
+                      onClick={() => p.onOpenUpdateDialog?.()}
+                    >
+                      View notes
+                    </button>
+                  </div>
+                </Show>
+
+                <Show when={upd()?.phase === "ready" && upd()?.version}>
+                  <div class="mt-3 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      class="flex h-8 items-center gap-1.5 rounded-full bg-primary px-3.5 text-xs font-medium text-on-primary hover:brightness-110"
+                      onClick={() => p.onInstallUpdate?.()}
+                    >
+                      <Icon name="refresh" size={15} /> Restart & install v{upd()!.version}
+                    </button>
+                    <button
+                      type="button"
+                      class="h-8 rounded-full px-3 text-xs font-medium text-primary hover:bg-primary/10"
+                      onClick={() => p.onOpenUpdateDialog?.()}
+                    >
+                      View notes
+                    </button>
+                  </div>
+                </Show>
+
+                <Show when={upd()?.phase === "installing"}>
+                  <div class="mt-3 flex items-center gap-2 text-xs text-muted">
+                    <span class="inline-block size-3.5 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+                    <span>Preparing restart & installer…</span>
+                  </div>
+                </Show>
+
+                <Show when={upd()?.phase === "error" && upd()?.error}>
+                  <div class="mt-3 space-y-2 rounded-xl bg-danger/10 px-3 py-2 text-xs text-danger">
+                    <div>{upd()!.error}</div>
+                    <div class="flex items-center gap-2">
+                      <button
+                        type="button"
+                        class="rounded-full bg-danger/15 px-2.5 py-1 font-medium hover:bg-danger/20"
+                        onClick={() => (upd()!.version ? p.onDownloadUpdate?.() : p.onCheckUpdate?.())}
+                      >
+                        Try again
+                      </button>
+                      <button
+                        type="button"
+                        class="rounded-full px-2.5 py-1 font-medium text-text hover:bg-hover"
+                        onClick={() => void api.openExternal(upd()!.releaseUrl ?? "https://github.com/abdallahsaber065/pulse-mail/releases/latest")}
+                      >
+                        GitHub Releases
+                      </button>
+                    </div>
+                  </div>
+                </Show>
+              </div>
+
+              <Row
+                title="Check for updates automatically"
+                desc="Checks once after launch and at most once a day when you open the window — never polls in the background."
+              >
+                <Toggle label="Check for updates automatically" checked={p.prefs.update_check === "1"} onChange={(v) => p.onPref("update_check", v ? "1" : "0")} />
+              </Row>
+              <Row
+                title="Download updates automatically"
+                desc="Downloads signature-verified updates in the background so Restart & install is instant. Installing always waits for your click."
+              >
+                <Toggle label="Download updates automatically" checked={p.prefs.update_auto_download === "1"} onChange={(v) => p.onPref("update_auto_download", v ? "1" : "0")} />
+              </Row>
+            </Section>
+
             <Section title="About">
               <div class="space-y-1 py-2 text-xs text-muted">
-                <div>Pulse Mail {p.status.version}</div>
+                <div>Pulse Mail {upd()?.currentVersion ?? p.status.version}</div>
                 <div class="selectable break-all">Local data: {p.status.dataDir}</div>
                 <div>
                   Your mail stays on this PC. Sign-in tokens live in{" "}
                   {isWindows() ? "Windows Credential Manager" : "your OS credential store"}.
                 </div>
               </div>
-              <Row title="Check for updates when Pulse Mail starts" desc="One quiet check after launch — never in the background while you work." stack>
-                <Toggle label="Check for updates at startup" checked={p.prefs.update_check === "1"} onChange={(v) => p.onPref("update_check", v ? "1" : "0")} />
-              </Row>
-              <Row title="Download updates automatically" desc="New versions download in the background; installing always waits for you." stack>
-                <Toggle label="Download updates automatically" checked={p.prefs.update_auto_download === "1"} onChange={(v) => p.onPref("update_auto_download", v ? "1" : "0")} />
-              </Row>
-              <Row title="Check now" desc="Look for a newer version right now." stack>
-                <button
-                  class="h-9 self-start rounded-full px-4 text-sm font-medium text-primary hover:bg-primary/10 disabled:opacity-50"
-                  disabled={checkingUpdate()}
-                  onClick={() => void checkForUpdates()}
-                >
-                  {checkingUpdate() ? "Checking…" : "Check for updates"}
-                </button>
-              </Row>
               <Row title="Logs" desc="Rolling local log files, kept for 7 days. Never message contents or tokens." stack>
                 <button
                   class="h-9 self-start rounded-full px-4 text-sm font-medium text-primary hover:bg-primary/10"

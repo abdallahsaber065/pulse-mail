@@ -57,3 +57,27 @@ signature-verified before install; the Windows NSIS install runs in
   from v0.5.0 on, every tag flows to installed apps automatically.
 - VERIFY-LIVE gains an updates section that can only be exercised once two
   releases exist.
+
+## Amendment (2026-12-07): State Machine, Progress, Clean Shutdown & 24h Recheck
+
+- Replaced ad-hoc `Pending` / `Downloaded` globals with a single serialized
+  `UpdateManager` state machine (`idle | checking | upToDate | available | downloading | ready | installing | error`)
+  exposed via `update_status`, `update_check`, `update_download`, `update_install`,
+  and `update_dismiss` (all allowlisted in `build.rs` and `capabilities/default.json`)
+  and pushed to open windows and the tray menu via `"update-state"`.
+- Added explicit download progress reporting (120 ms throttled byte/percentage
+  updates), defense-in-depth HTTPS GitHub host validation (`github.com` /
+  `*.githubusercontent.com`), strict semver release URL construction, and
+  retry-safe retention of verified bytes until `install()` succeeds.
+- Added event-driven 24-hour re-checking when reopening the main window from
+  the tray (0% idle CPU, still zero background polling loops), plus pre-install
+  sync shutdown, passive SQLite WAL checkpointing, and `installing_update` exit
+  gating so Windows NSIS replaces the app cleanly.
+- Updated `.github/workflows/release.yml` to verify `TAURI_SIGNING_PRIVATE_KEY`
+  on non-fork releases and extract version notes from `CHANGELOG.md` into
+  `latest.json`.
+- Added persistent UI surfaces: subtle `TopBar` update chip, accessible
+  `UpdateDialog` modal (plain-text notes, progress bar, Restart & install),
+  dedicated Settings → System → **Updates** card, tray menu integration, and
+  Command Palette actions.
+

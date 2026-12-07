@@ -138,6 +138,21 @@ and export (R4), drag and drop (R5), mini window (R6), CI (M3).
 
 ## Progress log
 
+- **2026-12-07 (in-app update handler, ADR 0027 amendment):** Upgraded the
+  self-updater (`src-tauri/src/update.rs`) into a serialized, panic-isolated
+  `UpdateManager` state machine (`update_status`, `update_check`,
+  `update_download`, `update_install`, `update_dismiss`) emitting `"update-state"`
+  with throttled byte progress. Fixed the silent manual check bug when
+  `update_auto_download=1`, added HTTPS GitHub host validation + semver release
+  URL checks, retained minisign-verified bytes across install retries, added
+  event-driven 24 h re-checks on window open (zero background polling), and
+  stopped sync engines + checkpointed SQLite WAL with `installing_update` exit
+  gating before launching installers. Added persistent `TopBar` update chip,
+  accessible `UpdateDialog` (safe plain-text release notes, progress bar,
+  Restart & install), dedicated Settings → System → Updates card, dynamic tray
+  menu item, Command Palette entries, interactive demo updater (`mock.ts`), and
+  `CHANGELOG.md` release-notes extraction + signing-key check in `release.yml`.
+
 - **2026-12-07 (responsiveness, WAL read separation, action queue & smooth navigation, ADR 0030):**
   Separated UI SQLite reads onto a dedicated WAL read-only connection
   (`AppState.read_store`, `PRAGMA query_only = ON`, `busy_timeout = 5000`) and

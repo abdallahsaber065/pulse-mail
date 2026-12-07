@@ -16,6 +16,7 @@ import { createComposeController } from "./lib/use-compose";
 import { createSelectionController, type SelectionOverride } from "./lib/use-selection";
 import { createThreadActions, type ThreadActionRef } from "./lib/use-thread-actions";
 import SettingsPanel from "./components/SettingsPanel";
+import UpdateDialog from "./components/UpdateDialog";
 import { TopProgress } from "./components/SyncIndicator";
 import { snack, SnackbarHost } from "./components/Snackbar";
 import { confirmDialog, DialogHost } from "./components/ui/dialog";
@@ -44,6 +45,7 @@ import type {
   SyncStatus,
   SyncWindow,
   ThreadRow,
+  UpdateState,
 } from "./lib/types";
 
 type ThreadRef = ThreadActionRef;
@@ -92,6 +94,8 @@ export default function App() {
   const [help, setHelp] = createSignal(false);
   const [settings, setSettings] = createSignal(false);
   const [palette, setPalette] = createSignal(false);
+  const [updateState, setUpdateState] = createSignal<UpdateState | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = createSignal(false);
   const [tick, setTick] = createSignal(0); // bump to reload after "mail-updated"
   const [overrides, setOverrides] = createSignal<Record<string, SelectionOverride>>({});
   const [msgs, setMsgs] = createSignal<Message[]>([]);
@@ -794,6 +798,72 @@ export default function App() {
       if (id === "INBOX") setCategory(null);
     });
 
+  const applyUpdateState = (next: UpdateState) => {
+    const prev = updateState();
+    setUpdateState(next);
+    if (!next.version) return;
+    const isDismissed = next.dismissedVersion === next.version;
+    if (next.phase === "available" && prev?.phase !== "available" && !isDismissed && !updateModalOpen()) {
+      snack(`Pulse Mail v${next.version} is available`, {
+        duration: 8000,
+        action: { label: "View", run: () => setUpdateModalOpen(true) },
+      });
+    } else if (next.phase === "ready" && prev?.phase !== "ready" && !updateModalOpen()) {
+      snack(`Pulse Mail v${next.version} is ready to install`, {
+        duration: 15000,
+        action: { label: "Restart & install", run: () => void installUpdate() },
+      });
+    }
+  };
+
+  const checkUpdates = async (openModal = false) => {
+    if (openModal) setUpdateModalOpen(true);
+    try {
+      const snap = await api.updateCheck();
+      applyUpdateState(snap);
+      if (snap.phase === "upToDate") {
+        snack(`You're on the latest version (v${snap.currentVersion}).`);
+      }
+    } catch (e) {
+      snack((e as Error).message);
+    }
+  };
+
+  const downloadUpdate = async () => {
+    try {
+      const snap = await api.updateDownload();
+      applyUpdateState(snap);
+    } catch (e) {
+      snack((e as Error).message);
+    }
+  };
+
+  const installUpdate = async () => {
+    try {
+      await api.updateInstall();
+      if (isDemo) {
+        await refetchStatus();
+        setUpdateModalOpen(false);
+        const s = await api.updateStatus();
+        setUpdateState(s);
+        snack(`Updated to Pulse Mail v${s.currentVersion} (demo)`);
+      }
+    } catch (e) {
+      snack((e as Error).message);
+    }
+  };
+
+  const dismissUpdate = async () => {
+    const ver = updateState()?.version;
+    if (!ver) return;
+    try {
+      const snap = await api.updateDismiss(ver);
+      setUpdateState(snap);
+    } catch {
+      // Ignore dismiss failure
+    }
+  };
+
   onMount(() => {
     if (!isDemo || !urlParams?.has("toast")) return;
     const t = window.setTimeout(() => setDemoToast(true), 700);
@@ -841,6 +911,8 @@ export default function App() {
         window.clearTimeout(idlePreload);
       }
     });
+    // Hydrate current updater state (keeps update pill & dialog accurate when reopening from tray).
+    void api.updateStatus().then((s) => setUpdateState(s), () => {});
     // Register cleanups synchronously (inside the owner), then do async work.
     let disposed = false;
     let unlisteners: (() => void)[] = [];
@@ -884,20 +956,13 @@ export default function App() {
         void api.takePendingOpen();
         openTarget(t);
       }),
-      onEvent<{ version: string }>("update-available", (u) => {
-        snack(`Pulse Mail ${u.version} is available`, {
-          duration: 8000,
-          action: { label: "Install", run: () => void api.updateInstall().catch((e: Error) => snack(e.message)) },
-        });
-      }),
-      onEvent<{ version: string }>("update-downloading", () => {
-        snack("Downloading the update in the background…", { duration: 4000 });
-      }),
-      onEvent<{ version: string }>("update-ready", (u) => {
-        snack(`Update to ${u.version} downloaded — restart to install`, {
-          duration: 15000,
-          action: { label: "Restart", run: () => void api.updateInstall().catch((e: Error) => snack(e.message)) },
-        });
+      onEvent<UpdateState>("update-state", (u) => applyUpdateState(u)),
+      onEvent<null>("open-update", () => {
+        setUpdateModalOpen(true);
+        const cur = updateState();
+        if (!cur || cur.phase === "idle" || cur.phase === "upToDate" || cur.phase === "error") {
+          void checkUpdates(true);
+        }
       }),
     ]).then((u) => {
       if (disposed) u.forEach((f) => f());
@@ -1124,6 +1189,7 @@ export default function App() {
       category,
       accounts,
       collapsed,
+      updateState,
       archive,
       restoreToInbox,
       notSpam,
@@ -1144,6 +1210,13 @@ export default function App() {
       toggleCollapsed: () => setCollapsed((c) => !c),
       openSettings: () => setSettings(true),
       openHelp: () => setHelp(true),
+      checkUpdates: () => void checkUpdates(true),
+      downloadUpdate: () => {
+        setUpdateModalOpen(true);
+        void downloadUpdate();
+      },
+      installUpdate: () => void installUpdate(),
+      openUpdateDialog: () => setUpdateModalOpen(true),
     });
 
   // Reading pane: right / bottom / full page, falling back to full page
@@ -1253,6 +1326,8 @@ export default function App() {
         online={online()}
         activity={activity()}
         searchRef={(el) => (searchInput = el)}
+        update={updateState()}
+        onOpenUpdate={() => setUpdateModalOpen(true)}
         demo={isDemo && !shotMode}
       />
       <div class="flex min-h-0 flex-1">
@@ -1527,11 +1602,28 @@ export default function App() {
           onAccountNotify={(id, m) => void updateSetting(() => api.setNotifications(m, id))}
           onPauseHistory={(id, pause) => void pauseHistory(id, pause)}
           onAccountSettings={(id, st) => void updateSetting(() => api.setAccountSettings(id, st))}
+          update={updateState()}
+          onCheckUpdate={() => void checkUpdates(false)}
+          onDownloadUpdate={() => void downloadUpdate()}
+          onInstallUpdate={() => void installUpdate()}
+          onOpenUpdateDialog={() => setUpdateModalOpen(true)}
           onCacheUpdated={() => {
             void refetchStatus();
             setTick((n) => n + 1);
           }}
         />
+      </Show>
+      <Show when={updateModalOpen() && updateState()}>
+        {(upd) => (
+          <UpdateDialog
+            state={upd()}
+            onCheck={() => void checkUpdates(true)}
+            onDownload={() => void downloadUpdate()}
+            onInstall={() => void installUpdate()}
+            onDismiss={() => void dismissUpdate()}
+            onClose={() => setUpdateModalOpen(false)}
+          />
+        )}
       </Show>
       <Show when={onboarding() && status()}>
         <Onboarding

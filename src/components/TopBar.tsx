@@ -5,7 +5,7 @@ import SyncIndicator from "./SyncIndicator";
 import SearchSyntaxGuide from "./SearchSyntaxGuide";
 import { applySuggestion, getSearchSuggestions } from "../lib/search-syntax";
 import { theme } from "../lib/theme";
-import type { Account, Activity, SyncStatus } from "../lib/types";
+import type { Account, Activity, SyncStatus, UpdateState } from "../lib/types";
 
 interface Props {
   query: string;
@@ -25,6 +25,9 @@ interface Props {
   online: boolean;
   activity: Activity[];
   searchRef(el: HTMLInputElement): void;
+  /** Live in-app update status for the subtle TopBar chip. */
+  update?: UpdateState | null;
+  onOpenUpdate?(): void;
   /** Tiny "Demo" chip; omitted from screenshot/GIF captures (`?shot=1`). */
   demo?: boolean;
 }
@@ -214,6 +217,54 @@ export default function TopBar(p: Props) {
       </div>
 
       <div class="ml-auto flex items-center gap-1">
+        <Show
+          when={
+            p.update &&
+            p.onOpenUpdate &&
+            p.update.version &&
+            p.update.dismissedVersion !== p.update.version &&
+            (p.update.phase === "available" || p.update.phase === "downloading" || p.update.phase === "ready")
+          }
+        >
+          {(() => {
+            const u = () => p.update!;
+            const pct = () =>
+              u().totalBytes && u().totalBytes! > 0
+                ? Math.min(100, Math.round((u().downloadedBytes / u().totalBytes!) * 100))
+                : null;
+            return (
+              <button
+                type="button"
+                class={`mr-1 flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-xs font-medium transition-colors ${
+                  u().phase === "ready"
+                    ? "bg-primary text-on-primary hover:brightness-110"
+                    : "bg-secondary-container text-on-secondary-container hover:brightness-95"
+                }`}
+                onClick={() => p.onOpenUpdate?.()}
+                title={
+                  u().phase === "ready"
+                    ? `Pulse Mail v${u().version} is ready — click to restart & install`
+                    : u().phase === "downloading"
+                      ? `Downloading Pulse Mail v${u().version}`
+                      : `Pulse Mail v${u().version} is available`
+                }
+              >
+                <Icon
+                  name={u().phase === "ready" ? "refresh" : "cloudDownload"}
+                  size={15}
+                  class={u().phase === "downloading" ? "animate-pulse" : ""}
+                />
+                <span>
+                  {u().phase === "ready"
+                    ? "Restart to update"
+                    : u().phase === "downloading"
+                      ? `Updating${pct() !== null ? ` ${pct()}%` : "…"}`
+                      : `Update v${u().version}`}
+                </span>
+              </button>
+            );
+          })()}
+        </Show>
         <Show when={p.accounts.length > 0}>
           <SyncIndicator
             sync={p.sync}

@@ -204,7 +204,7 @@ yet exercised against the real account.
 | App icon | Done | Full brand icon suite (tray, taskbar, installer, toast) since `6555d4b` |
 | Installer (NSIS, per-user) | Partial | Configured, never installed on the PC |
 | Tray unread badge | Done | Taskbar overlay with the unread count ("9+" above nine), a dot on the tray icon, per-account tooltip; updates 400 ms after mail changes | `badge.rs`, `tray.rs` |
-| Auto-update | Done | GitHub Releases + minisign (`update.rs`, ADR 0027). Check once after launch; install waits for a click. |
+| Auto-update | Done (untested live across two releases) | GitHub Releases `latest.json` + Ed25519 minisign (`update.rs`, ADR 0027). State-machine `UpdateManager` with 45 s startup + 24 h event-driven window-open check (no polling), manual check & download with byte progress, auto-download toggle, persistent TopBar pill, `UpdateDialog` modal, Settings → System → Updates card, tray menu & Command Palette actions, and clean WAL checkpoint + sync shutdown before restart. | `update.rs`, `UpdateDialog.tsx`, `TopBar.tsx`, `SettingsPanel.tsx`, `tray.rs` |
 | Code signing (Authenticode / Apple notarization) | Not started | Updater signatures exist; OS SmartScreen / Gatekeeper still warn. |
 
 ### Platforms

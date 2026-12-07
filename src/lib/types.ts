@@ -165,10 +165,30 @@ export interface ActionFailure {
   message: string;
 }
 
-/** An update announced by the updater (GitHub Releases manifest). */
-export interface UpdateAvail {
-  version: string;
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "upToDate"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "installing"
+  | "error";
+
+/** Full in-app updater state snapshot owned by Rust (`src-tauri/src/update.rs`). */
+export interface UpdateState {
+  phase: UpdatePhase;
+  currentVersion: string;
+  version: string | null;
+  date: string | null;
   notes: string;
+  releaseUrl: string | null;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  lastCheckedAt: number | null;
+  dismissedVersion: string | null;
+  error: string | null;
+  canAutoInstall: boolean;
 }
 
 export type PrefKey = keyof Prefs;

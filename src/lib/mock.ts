@@ -1,8 +1,24 @@
 // Demo mailbox for UI work (`pnpm dev`) and optional Tauri `PULSE_MAIL_DEMO=1`.
 // Never used in release builds. All senders and companies are fictional.
-import type { Account, Activity, AppStatus, Draft, Label, Message, RenderedMessage, SyncStatus, ThreadRow } from "./types";
+import type { Account, Activity, AppStatus, Draft, Label, Message, RenderedMessage, SyncStatus, ThreadRow, UpdateState } from "./types";
 import { threadKey, type SelectionSource, type ThreadKey } from "./selection";
 import { needsServer } from "./search";
+
+const mockListeners = new Map<string, Set<(payload: unknown) => void>>();
+
+export function onMockEvent(name: string, cb: (payload: unknown) => void): () => void {
+  let set = mockListeners.get(name);
+  if (!set) {
+    set = new Set();
+    mockListeners.set(name, set);
+  }
+  set.add(cb);
+  return () => set!.delete(cb);
+}
+
+function emitMockEvent(name: string, payload: unknown) {
+  mockListeners.get(name)?.forEach((fn) => fn(payload));
+}
 
 const now = Date.now();
 const min = 60_000;
@@ -366,6 +382,72 @@ const status: AppStatus = {
   },
 };
 
+const MOCK_UPDATE_VERSION = "0.5.0";
+const MOCK_UPDATE_BYTES = 9_400_000;
+const MOCK_UPDATE_NOTES = `### Highlights
+- Instant local-first actions powered by SQLite WAL separation and background sync queue
+- Smart verification code handling: auto-mark unread code emails as read on copy with one-click Undo
+- Smoother split-pane navigation with auto-advance on archive, hover prefetching, and frame height caching`;
+
+const updatePreset = typeof location !== "undefined" ? new URLSearchParams(location.search).get("update") : null;
+let mockUpdate: UpdateState = {
+  phase: updatePreset === "ready" ? "ready" : updatePreset === "available" ? "available" : "idle",
+  currentVersion: status.version,
+  version: updatePreset === "ready" || updatePreset === "available" ? MOCK_UPDATE_VERSION : null,
+  date: updatePreset === "ready" || updatePreset === "available" ? new Date().toISOString() : null,
+  notes: updatePreset === "ready" || updatePreset === "available" ? MOCK_UPDATE_NOTES : "",
+  releaseUrl:
+    updatePreset === "ready" || updatePreset === "available"
+      ? `https://github.com/abdallahsaber065/pulse-mail/releases/tag/v${MOCK_UPDATE_VERSION}`
+      : null,
+  downloadedBytes: updatePreset === "ready" ? MOCK_UPDATE_BYTES : 0,
+  totalBytes: updatePreset === "ready" || updatePreset === "available" ? MOCK_UPDATE_BYTES : null,
+  lastCheckedAt: updatePreset ? Date.now() : null,
+  dismissedVersion: null,
+  error: null,
+  canAutoInstall: true,
+};
+
+let mockDownloadTimer: ReturnType<typeof setInterval> | undefined;
+
+function startMockUpdateDownload() {
+  if (mockDownloadTimer) clearInterval(mockDownloadTimer);
+  const steps = 6;
+  let step = 0;
+  mockDownloadTimer = setInterval(() => {
+    step++;
+    const done = step >= steps;
+    mockUpdate = {
+      ...mockUpdate,
+      phase: done ? "ready" : "downloading",
+      downloadedBytes: done ? MOCK_UPDATE_BYTES : Math.round((MOCK_UPDATE_BYTES * step) / steps),
+      totalBytes: MOCK_UPDATE_BYTES,
+      error: null,
+    };
+    emitMockEvent("update-state", structuredClone(mockUpdate));
+    if (done && mockDownloadTimer) {
+      clearInterval(mockDownloadTimer);
+      mockDownloadTimer = undefined;
+    }
+  }, 140);
+}
+
+async function runMockUpdateDownloadSync() {
+  const steps = 4;
+  for (let step = 1; step <= steps; step++) {
+    await new Promise((r) => setTimeout(r, 90));
+    const done = step >= steps;
+    mockUpdate = {
+      ...mockUpdate,
+      phase: done ? "ready" : "downloading",
+      downloadedBytes: done ? MOCK_UPDATE_BYTES : Math.round((MOCK_UPDATE_BYTES * step) / steps),
+      totalBytes: MOCK_UPDATE_BYTES,
+      error: null,
+    };
+    emitMockEvent("update-state", structuredClone(mockUpdate));
+  }
+}
+
 const MOCK_FRAME_SCRIPT = `(function(){var d=document,P=parent;function post(m){m.pm=1;P.postMessage(m,"*");}function h(){var e=d.documentElement,b=d.body;post({t:"h",v:Math.ceil(Math.max(e.scrollHeight,b?b.scrollHeight:0))});}d.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;if(a){e.preventDefault();post({t:"link",href:a.getAttribute("href")||"",text:(a.textContent||"").trim().slice(0,300)});}},true);if(window.ResizeObserver)new ResizeObserver(h).observe(d.documentElement);window.addEventListener("load",h);h();})();`;
 
 function mockRender(m: Message, dark: boolean): RenderedMessage {
@@ -589,10 +671,95 @@ export async function handle(cmd: string, args?: Record<string, unknown>): Promi
     case "open_logs_dir":
       console.info("[demo] would open the logs folder");
       return;
-    case "update_check":
-      return null;
-    case "update_install":
+    case "update_status":
+      return structuredClone(mockUpdate);
+    case "update_check": {
+      mockUpdate = {
+        ...mockUpdate,
+        phase: "checking",
+        error: null,
+      };
+      emitMockEvent("update-state", structuredClone(mockUpdate));
+      await new Promise((r) => setTimeout(r, 250));
+      const autoDownload = status.prefs.update_auto_download === "1";
+      const alreadyReady = mockUpdate.version === MOCK_UPDATE_VERSION && mockUpdate.downloadedBytes === MOCK_UPDATE_BYTES;
+      mockUpdate = {
+        ...mockUpdate,
+        phase: alreadyReady ? "ready" : autoDownload ? "downloading" : "available",
+        version: MOCK_UPDATE_VERSION,
+        date: new Date().toISOString(),
+        notes: MOCK_UPDATE_NOTES,
+        releaseUrl: `https://github.com/abdallahsaber065/pulse-mail/releases/tag/v${MOCK_UPDATE_VERSION}`,
+        downloadedBytes: alreadyReady ? MOCK_UPDATE_BYTES : 0,
+        totalBytes: MOCK_UPDATE_BYTES,
+        lastCheckedAt: Date.now(),
+        error: null,
+      };
+      emitMockEvent("update-state", structuredClone(mockUpdate));
+      if (autoDownload && !alreadyReady) {
+        startMockUpdateDownload();
+      }
+      return structuredClone(mockUpdate);
+    }
+    case "update_download": {
+      if (!mockUpdate.version) {
+        throw new Error("Check for updates first.");
+      }
+      if (mockUpdate.phase === "ready" || mockUpdate.phase === "downloading") {
+        return structuredClone(mockUpdate);
+      }
+      mockUpdate = {
+        ...mockUpdate,
+        phase: "downloading",
+        downloadedBytes: 0,
+        totalBytes: MOCK_UPDATE_BYTES,
+        error: null,
+      };
+      emitMockEvent("update-state", structuredClone(mockUpdate));
+      startMockUpdateDownload();
+      return structuredClone(mockUpdate);
+    }
+    case "update_dismiss": {
+      const ver = String(args?.version ?? "").replace(/^v/, "");
+      mockUpdate = { ...mockUpdate, dismissedVersion: ver || mockUpdate.version };
+      emitMockEvent("update-state", structuredClone(mockUpdate));
+      return structuredClone(mockUpdate);
+    }
+    case "update_install": {
+      if (!mockUpdate.version) throw new Error("No update is available yet.");
+      if (mockUpdate.phase !== "ready") {
+        mockUpdate = {
+          ...mockUpdate,
+          phase: "downloading",
+          downloadedBytes: 0,
+          totalBytes: MOCK_UPDATE_BYTES,
+          error: null,
+        };
+        emitMockEvent("update-state", structuredClone(mockUpdate));
+        await runMockUpdateDownloadSync();
+      }
+      mockUpdate = { ...mockUpdate, phase: "installing", error: null };
+      emitMockEvent("update-state", structuredClone(mockUpdate));
+      await new Promise((r) => setTimeout(r, 350));
+      // Demo mode simulates completing the update cleanly without killing the browser tab.
+      status.version = mockUpdate.version!;
+      mockUpdate = {
+        phase: "upToDate",
+        currentVersion: status.version,
+        version: null,
+        date: null,
+        notes: "",
+        releaseUrl: null,
+        downloadedBytes: 0,
+        totalBytes: null,
+        lastCheckedAt: Date.now(),
+        dismissedVersion: null,
+        error: null,
+        canAutoInstall: true,
+      };
+      emitMockEvent("update-state", structuredClone(mockUpdate));
       return;
+    }
     case "sign_in": {
       const reconnectId = args?.accountId;
       if (reconnectId != null) {

@@ -11,7 +11,7 @@ import type {
   CacheMaintenanceResult,
   ComposeInit,
   ComposeMode,
-  UpdateAvail,
+  UpdateState,
   ContactSuggestion,
   Draft,
   Sending,
@@ -132,10 +132,16 @@ export const api = {
   openExternal: (url: string) => call<void>("open_external", { url }),
   /** Reveal the local logs folder in Explorer (Settings → About). */
   openLogsDir: () => call<void>("open_logs_dir"),
-  /** Check GitHub Releases for a newer version (null = up to date). */
-  updateCheck: () => call<UpdateAvail | null>("update_check"),
-  /** Install the pending update: background bytes when present, else download + install. */
+  /** Current updater state snapshot (hydrates reopened windows). */
+  updateStatus: () => call<UpdateState>("update_status"),
+  /** Check GitHub Releases for a newer version (starts background download when update_auto_download=1). */
+  updateCheck: () => call<UpdateState>("update_check"),
+  /** Explicitly download the pending update with progress events. */
+  updateDownload: () => call<UpdateState>("update_download"),
+  /** Install the verified update (downloading first if needed) and restart. */
   updateInstall: () => call<void>("update_install"),
+  /** Hide the TopBar update pill for a version while keeping it in Settings. */
+  updateDismiss: (version: string) => call<UpdateState>("update_dismiss", { version }),
   setDestroyOnClose: (enabled: boolean) => call<void>("set_destroy_on_close", { enabled }),
   setAutostart: (enabled: boolean) => call<boolean>("set_autostart", { enabled }),
   compactCache: () => call<CacheMaintenanceResult>("compact_cache"),
@@ -153,15 +159,14 @@ export async function onEvent<T>(
     | "sync-status"
     | "sync-activity"
     | "open-thread"
+    | "open-update"
     | "send-result"
     | "accounts-changed"
-    | "update-available"
-    | "update-downloading"
-    | "update-ready"
+    | "update-state"
     | "window-visibility",
   cb: (payload: T) => void,
 ): Promise<Unlisten> {
-  if (isDemo) return () => {};
+  if (isDemo) return mock.onMockEvent(name, cb as (payload: unknown) => void);
   const { listen } = await import("@tauri-apps/api/event");
   return listen<T>(name, (e) => cb(e.payload));
 }

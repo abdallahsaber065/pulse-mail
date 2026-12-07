@@ -26,6 +26,13 @@ impl Store {
         Ok(())
     }
 
+    /// Flush committed WAL frames into the main database file before shutting
+    /// down for an in-app update so the new version opens cleanly.
+    pub fn checkpoint_wal(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+        Ok(())
+    }
+
     /// Checkpoint WAL, compact freed pages with VACUUM, and refresh stats.
     /// Returns `(before_bytes, after_bytes)`.
     pub fn compact_cache(&self) -> Result<(i64, i64)> {

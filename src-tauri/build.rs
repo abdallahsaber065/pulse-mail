@@ -52,8 +52,11 @@ const COMMANDS: &[&str] = &[
     "save_attachment",
     "search_contacts",
     "get_attachment_data",
+    "update_status",
     "update_check",
+    "update_download",
     "update_install",
+    "update_dismiss",
 ];
 
 fn main() {

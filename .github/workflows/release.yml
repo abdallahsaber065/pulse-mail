@@ -114,6 +114,46 @@ jobs:
       - name: Build frontend
         run: pnpm build
 
+      - name: Check updater signing key
+        shell: bash
+        env:
+          IS_FORK: ${{ github.event.repository.fork }}
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          set +x
+          if [ "$HAS_KEY" = "true" ]; then
+            echo "Updater signing key is configured."
+          else
+            msg="Repository secret TAURI_SIGNING_PRIVATE_KEY is not set. In-app auto-update signatures will not be generated."
+            if [ "$IS_FORK" = "true" ]; then
+              echo "::warning::$msg"
+            else
+              echo "::error::$msg Add TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD in Actions secrets."
+              exit 1
+            fi
+          fi
+
+      - name: Extract release notes for updater manifest
+        id: notes
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name || inputs.tag }}
+        run: |
+          ver="${TAG#v}"
+          notes=$(awk -v v="$ver" '
+            $0 ~ "^## \\[" v "\\]" { in_sec=1; next }
+            in_sec && /^## \[/ { exit }
+            in_sec { print }
+          ' CHANGELOG.md)
+          if [ -z "$notes" ]; then
+            notes="See the full changelog on GitHub Releases for v${ver}."
+          fi
+          {
+            echo "body<<EOF_NOTES"
+            printf '%s\n' "$notes"
+            echo "EOF_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build Tauri App & Upload to Draft Release
         uses: tauri-apps/tauri-action@v0
         env:
@@ -125,6 +165,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name || inputs.tag }}
           releaseName: 'Pulse Mail ${{ github.ref_name || inputs.tag }}'
+          releaseBody: ${{ steps.notes.outputs.body }}
           args: ${{ matrix.args }}
           releaseDraft: true
           prerelease: false

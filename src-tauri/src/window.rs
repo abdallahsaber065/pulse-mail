@@ -36,6 +36,8 @@ pub fn show_main(app: &AppHandle) {
     let _ = window.show();
     let _ = window.set_focus();
     let _ = window.emit("window-visibility", true);
+    // Event-driven 24h update check when reopening the window (zero idle wakeups).
+    tauri::async_runtime::spawn(crate::update::maybe_auto_check(app.clone(), true));
     // Open/reopen marker for the PLAN.md window-latency targets.
     tracing::info!(
         ms = crate::started().elapsed().as_millis() as u64,

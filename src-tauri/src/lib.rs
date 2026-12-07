@@ -44,6 +44,8 @@ pub struct AppState {
     pub statuses: Mutex<BTreeMap<i64, Arc<sync::status::StatusCell>>>,
     pub pending_open: Mutex<Option<window::OpenTarget>>,
     pub destroy_on_close: AtomicBool,
+    /// True while an in-app update is shutting down the app so ExitRequested allows exit.
+    pub installing_update: AtomicBool,
     pub images: render::proxy::ImageProxy,
     /// Bounded LRU cache of rendered email frame documents.
     pub render_cache: Mutex<commands::mail::RenderCache>,
@@ -279,15 +281,15 @@ pub fn run() {
                 statuses: Mutex::new(BTreeMap::new()),
                 pending_open: Mutex::new(None),
                 destroy_on_close: AtomicBool::new(destroy_on_close),
+                installing_update: AtomicBool::new(false),
                 images: render::proxy::ImageProxy::new(),
                 render_cache: Mutex::new(commands::mail::RenderCache::default()),
                 files_dir: data_dir.join("attachments"),
             });
 
-            tray::build(&handle)?;
             app.manage(commands::selection::Selections::default());
-            app.manage(update::Pending::default());
-            app.manage(update::Downloaded::default());
+            app.manage(update::UpdateManager::new(env!("CARGO_PKG_VERSION")));
+            tray::build(&handle)?;
 
             let minimized = std::env::args().any(|a| a == "--minimized");
             if !minimized {
@@ -299,24 +301,7 @@ pub fn run() {
             let handle2 = handle.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(45)).await;
-                let (check, auto) = {
-                    let Some(state) = handle2.try_state::<AppState>() else {
-                        return;
-                    };
-                    let store = state.read_store.lock().unwrap_or_else(|e| e.into_inner());
-                    (
-                        prefs::get(&store, "update_check") == "1",
-                        prefs::get(&store, "update_auto_download") == "1",
-                    )
-                };
-                if !check {
-                    return;
-                }
-                match update::run_check(&handle2, auto, true).await {
-                    Ok(Some(info)) => tracing::info!(version = %info.version, "update available"),
-                    Ok(None) => tracing::debug!("no update available"),
-                    Err(e) => tracing::debug!(error = %e, "update check failed"),
-                }
+                update::maybe_auto_check(handle2, false).await;
             });
             // Cold-start marker: tray built, DB open, engines spawning.
             tracing::info!(ms = started.elapsed().as_millis() as u64, minimized, "startup ready");
@@ -373,17 +358,27 @@ pub fn run() {
             commands::mail::set_pref,
             commands::mail::save_attachment,
             commands::mail::get_attachment_data,
+            update::update_status,
             update::update_check,
+            update::update_download,
             update::update_install,
+            update::update_dismiss,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Pulse Mail");
 
-    app.run(|_app, event| {
+    app.run(|app, event| {
         // Closing the last window must not quit: the tray + sync keep running.
-        // Tray "Quit" calls app.exit(0), which carries an exit code.
+        // Tray "Quit" calls app.exit(0) (which carries an exit code), and an
+        // in-app update install sets `installing_update` so the installer can
+        // close and replace the binary cleanly.
         if let RunEvent::ExitRequested { code: None, api, .. } = event {
-            api.prevent_exit();
+            let installing = app
+                .try_state::<AppState>()
+                .is_some_and(|s| s.installing_update.load(std::sync::atomic::Ordering::Acquire));
+            if !installing {
+                api.prevent_exit();
+            }
         }
     });
 }

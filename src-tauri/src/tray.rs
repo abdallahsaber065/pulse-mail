@@ -6,14 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Listener, Manager};
+use tauri::{AppHandle, Emitter, Listener, Manager};
 
 pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Pulse Mail", true, None::<&str>)?;
     let sync = MenuItem::with_id(app, "sync", "Check mail now", true, None::<&str>)?;
+    let update_item = MenuItem::with_id(app, "update", "Check for updates", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open, &sync, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &sync, &update_item, &sep, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("Pulse Mail")
@@ -22,6 +23,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => crate::window::show_main(app),
             "sync" => sync_now(app),
+            "update" => open_update_from_tray(app),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -40,6 +42,22 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     }
     builder.build(app)?;
 
+    // Keep tray update label synced with update state transitions.
+    let update_menu_item = update_item.clone();
+    app.listen("update-state", move |ev| {
+        if let Ok(state) = serde_json::from_str::<serde_json::Value>(ev.payload()) {
+            let phase = state.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+            let ver = state.get("version").and_then(|v| v.as_str()).unwrap_or("");
+            let label = match phase {
+                "ready" if !ver.is_empty() => format!("Restart to update (v{ver})"),
+                "available" if !ver.is_empty() => format!("Update available (v{ver})"),
+                "downloading" => "Downloading update…".into(),
+                _ => "Check for updates".into(),
+            };
+            let _ = update_menu_item.set_text(label);
+        }
+    });
+
     // Refresh the badge whenever mail or counts change (debounced), and once at start.
     let h = app.clone();
     app.listen("mail-updated", move |_| schedule_badge(&h));
@@ -47,6 +65,11 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     app.listen("counts-updated", move |_| schedule_badge(&h2));
     schedule_badge(app);
     Ok(())
+}
+
+fn open_update_from_tray(app: &AppHandle) {
+    crate::window::show_main(app);
+    let _ = app.emit_to(crate::window::MAIN, "open-update", ());
 }
 
 static BADGE_PENDING: AtomicBool = AtomicBool::new(false);

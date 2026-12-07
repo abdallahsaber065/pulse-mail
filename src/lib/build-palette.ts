@@ -5,7 +5,7 @@ import { labelName } from "./format";
 import type { Command } from "./palette";
 import { prefs as uiPrefs } from "./prefs";
 import { theme } from "./theme";
-import type { Account, Category, Label, Message } from "./types";
+import type { Account, Category, Label, Message, UpdateState } from "./types";
 
 export interface PaletteThreadRef {
   threadId: string;
@@ -29,6 +29,7 @@ export interface PaletteDeps {
   category(): Category | null;
   accounts(): Account[];
   collapsed(): boolean;
+  updateState?(): UpdateState | null;
   archive(t: PaletteThreadRef): void;
   restoreToInbox(t: PaletteThreadRef): void;
   notSpam(t: PaletteThreadRef): void;
@@ -49,6 +50,10 @@ export interface PaletteDeps {
   toggleCollapsed(): void;
   openSettings(): void;
   openHelp(): void;
+  checkUpdates?(): void;
+  downloadUpdate?(): void;
+  installUpdate?(): void;
+  openUpdateDialog?(): void;
 }
 
 export function buildPaletteCommands(d: PaletteDeps): Command[] {
@@ -138,6 +143,17 @@ export function buildPaletteCommands(d: PaletteDeps): Command[] {
   add({ group: "Appearance", title: "Theme: system", icon: "auto", words: "dark light", run: () => theme.set("system") });
   add({ group: "Appearance", title: "Theme: light", icon: "sun", run: () => theme.set("light") });
   add({ group: "Appearance", title: "Theme: dark", icon: "moon", run: () => theme.set("dark") });
+  const upd = d.updateState?.();
+  if (upd?.phase === "ready" && upd.version && d.installUpdate) {
+    add({ group: "App", title: `Restart & install Pulse Mail v${upd.version}`, icon: "refresh", words: "update upgrade version", run: () => d.installUpdate!() });
+  } else if (upd?.phase === "available" && upd.version && d.downloadUpdate) {
+    add({ group: "App", title: `Download Pulse Mail v${upd.version}`, icon: "download", words: "update upgrade version", run: () => d.downloadUpdate!() });
+  } else if (upd?.phase === "downloading" && d.openUpdateDialog) {
+    add({ group: "App", title: "View update download progress", icon: "cloudDownload", words: "update upgrade version", run: () => d.openUpdateDialog!() });
+  }
+  if (d.checkUpdates) {
+    add({ group: "App", title: "Check for updates", icon: "cloudDownload", words: "update upgrade version release", run: () => d.checkUpdates!() });
+  }
   add({ group: "App", title: "Settings", icon: "settings", keys: ",", words: "preferences options", run: () => d.openSettings() });
   add({ group: "App", title: "Keyboard shortcuts", icon: "keyboard", keys: "?", words: "help", run: () => d.openHelp() });
   return cmds;
