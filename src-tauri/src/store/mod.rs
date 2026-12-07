@@ -645,6 +645,128 @@ impl Store {
         Ok(())
     }
 
+    /// Fast SQLite B-tree integrity check (single result row: true = "ok").
+    pub fn quick_check(&self) -> Result<bool> {
+        let status: String = self.conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        Ok(status.eq_ignore_ascii_case("ok"))
+    }
+
+    /// Ask SQLite to release unused page-cache memory back to the OS allocator
+    /// (called when the window stays hidden in the tray).
+    pub fn shrink_memory(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA shrink_memory;")?;
+        Ok(())
+    }
+
+    /// Checkpoint WAL, compact freed pages with VACUUM, and refresh stats.
+    /// Returns `(before_bytes, after_bytes)`.
+    pub fn compact_cache(&self) -> Result<(i64, i64)> {
+        let before = self.db_size()?;
+        self.conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE);
+             VACUUM;
+             PRAGMA optimize;",
+        )?;
+        let after = self.db_size()?;
+        Ok((before, after))
+    }
+
+    /// Rebuild the FTS5 full-text search index from the `messages` table.
+    pub fn rebuild_fts(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
+             PRAGMA optimize;",
+        )?;
+        Ok(())
+    }
+
+    /// Record when a thread was opened so LRU body eviction keeps recent reads.
+    pub fn touch_thread(&self, account_id: i64, thread_id: &str, now_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET last_opened_at = ?3 WHERE account_id = ?1 AND thread_id = ?2",
+            params![account_id, thread_id, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Bytes currently sitting in SQLite's freelist (reusable or reclaimable via VACUUM).
+    pub fn freelist_bytes(&self) -> Result<i64> {
+        self.conn.query_row(
+            "SELECT freelist_count * page_size FROM pragma_freelist_count(), pragma_page_size()",
+            [],
+            |r| r.get(0),
+        )
+    }
+
+    /// Evict cached message bodies (HTML + full text, keeping metadata, snippet,
+    /// and subject/sender/snippet FTS) in LRU order until active database +
+    /// attachment storage is under 90% of `budget_bytes`. Never evicts starred,
+    /// unread, or messages newer than `min_keep_after_ms`.
+    /// Returns the number of evicted messages.
+    pub fn evict_bodies_to_budget(&mut self, budget_bytes: i64, min_keep_after_ms: i64) -> Result<usize> {
+        let total = self.db_size()? + self.stored_attachment_bytes(None)?;
+        if total <= budget_bytes {
+            return Ok(0);
+        }
+        let target = budget_bytes.saturating_mul(9) / 10;
+        let mut active_bytes = self.db_size()? - self.freelist_bytes()? + self.stored_attachment_bytes(None)?;
+        if active_bytes <= target {
+            // File only looks big because of freelist pages; reclaim them.
+            let _ = self.compact_cache()?;
+            return Ok(0);
+        }
+
+        let mut evicted = 0usize;
+        loop {
+            if active_bytes <= target {
+                break;
+            }
+            let batch: Vec<(i64, String, i64)> = {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT account_id, id,
+                            MAX(0, LENGTH(body_text) + COALESCE(LENGTH(body_html), 0) - LENGTH(snippet)) AS est_bytes
+                     FROM messages
+                     WHERE body_loaded = 1
+                       AND is_starred = 0
+                       AND is_unread = 0
+                       AND internal_date < ?1
+                     ORDER BY last_opened_at ASC, internal_date ASC
+                     LIMIT 100",
+                )?;
+                stmt.query_map([min_keep_after_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_>>()?
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let tx = self.conn.transaction()?;
+            {
+                let mut upd = tx.prepare_cached(
+                    "UPDATE messages SET body_html = NULL, body_text = snippet, body_loaded = 0
+                     WHERE account_id = ?1 AND id = ?2",
+                )?;
+                let mut del_inline = tx.prepare_cached(
+                    "DELETE FROM attachments WHERE account_id = ?1 AND message_id = ?2 AND inline = 1",
+                )?;
+                for (acct, id, est) in &batch {
+                    upd.execute(params![acct, id])?;
+                    del_inline.execute(params![acct, id])?;
+                    active_bytes = (active_bytes - *est).max(0);
+                    evicted += 1;
+                    if active_bytes <= target {
+                        break;
+                    }
+                }
+            }
+            tx.commit()?;
+        }
+
+        if evicted > 0 {
+            let _ = self.compact_cache()?;
+        }
+        Ok(evicted)
+    }
+
     // ---- labels ---------------------------------------------------------
 
     pub fn replace_labels(&mut self, account_id: i64, labels: &[LabelRow]) -> Result<()> {
@@ -1123,13 +1245,15 @@ impl Store {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<ThreadRow>> {
+        // Two-phase pushdown: group only narrow keys + flags to apply LIMIT/OFFSET
+        // before hydrating the winning threads' metadata (never reads body_text/body_html).
         let mut stmt = self.conn.prepare_cached(
-            "WITH lm AS (
-                SELECT m.*,
-                       ROW_NUMBER() OVER (PARTITION BY m.account_id, m.thread_id ORDER BY m.internal_date DESC) AS rn,
-                       COUNT(*)     OVER (PARTITION BY m.account_id, m.thread_id) AS cnt,
-                       MAX(m.is_unread)  OVER (PARTITION BY m.account_id, m.thread_id) AS any_unread,
-                       MAX(m.is_starred) OVER (PARTITION BY m.account_id, m.thread_id) AS any_starred
+            "WITH hits AS (
+                SELECT m.account_id AS acct, m.thread_id AS tid,
+                       MAX(m.internal_date) AS last_date,
+                       COUNT(*) AS cnt,
+                       MAX(m.is_unread) AS any_unread,
+                       MAX(m.is_starred) AS any_starred
                 FROM messages m
                 JOIN message_labels ml ON ml.account_id = m.account_id AND ml.message_id = m.id
                 WHERE (?1 IS NULL OR m.account_id = ?1) AND ml.label_id = ?2
@@ -1137,14 +1261,29 @@ impl Store {
                                 WHERE c.account_id = m.account_id AND c.message_id = m.id
                                   AND c.label_id IN ('CATEGORY_SOCIAL', 'CATEGORY_PROMOTIONS', 'CATEGORY_UPDATES', 'CATEGORY_FORUMS')
                                 LIMIT 1), 'CATEGORY_PERSONAL') = ?5)
+                GROUP BY m.account_id, m.thread_id
+                ORDER BY last_date DESC, acct, tid
+                LIMIT ?3 OFFSET ?4
              )
-             SELECT thread_id, id, subject, from_name, from_email, snippet, internal_date,
-                    cnt, any_unread, any_starred, otp_code, account_id,
-                    EXISTS (SELECT 1 FROM message_labels mi WHERE mi.account_id = lm.account_id AND mi.label_id = 'IMPORTANT'
-                       AND mi.message_id IN (SELECT id FROM messages t WHERE t.account_id = lm.account_id AND t.thread_id = lm.thread_id))
-             FROM lm WHERE rn = 1
-             ORDER BY internal_date DESC, account_id, thread_id
-             LIMIT ?3 OFFSET ?4",
+             SELECT h.tid, m.id, m.subject, m.from_name, m.from_email, m.snippet, m.internal_date,
+                    h.cnt, h.any_unread, h.any_starred, m.otp_code, h.acct,
+                    EXISTS (SELECT 1 FROM message_labels mi
+                            JOIN messages t ON t.account_id = mi.account_id AND t.id = mi.message_id
+                            WHERE mi.account_id = h.acct AND mi.label_id = 'IMPORTANT' AND t.thread_id = h.tid)
+             FROM hits h
+             JOIN messages m ON m.account_id = h.acct AND m.id = (
+                SELECT m2.id
+                FROM messages m2
+                JOIN message_labels ml2 ON ml2.account_id = m2.account_id AND ml2.message_id = m2.id
+                WHERE m2.account_id = h.acct AND m2.thread_id = h.tid AND ml2.label_id = ?2
+                  AND (?5 IS NULL OR COALESCE((SELECT c.label_id FROM message_labels c
+                                WHERE c.account_id = m2.account_id AND c.message_id = m2.id
+                                  AND c.label_id IN ('CATEGORY_SOCIAL', 'CATEGORY_PROMOTIONS', 'CATEGORY_UPDATES', 'CATEGORY_FORUMS')
+                                LIMIT 1), 'CATEGORY_PERSONAL') = ?5)
+                ORDER BY m2.internal_date DESC, m2.rowid DESC
+                LIMIT 1
+             )
+             ORDER BY h.last_date DESC, h.acct, h.tid",
         )?;
         stmt.query_map(params![account_id, label_id, limit, offset, category], map_thread)?
             .collect()
@@ -1168,7 +1307,7 @@ impl Store {
         // columns (account, thread, last match date) grouped over the matches,
         // so a broad prefix query no longer materializes every matching full
         // row with window functions before the LIMIT; `lm` then re-applies the
-        // same filters but restricted to the ~50 selected threads.
+        // same filters restricted to the selected `(account_id, thread_id)` pairs.
         let mut stmt = self.conn.prepare_cached(
             "WITH hits AS (
                 SELECT m.account_id AS acct, m.thread_id AS tid, MAX(m.internal_date) AS last_date
@@ -1186,15 +1325,15 @@ impl Store {
                 LIMIT ?3 OFFSET ?7
              ),
              lm AS (
-                SELECT m.*,
-                       ROW_NUMBER() OVER (PARTITION BY m.account_id, m.thread_id ORDER BY m.internal_date DESC) AS rn,
+                SELECT m.id, m.account_id, m.thread_id, m.subject, m.from_name, m.from_email,
+                       m.snippet, m.internal_date, m.otp_code,
+                       ROW_NUMBER() OVER (PARTITION BY m.account_id, m.thread_id ORDER BY m.internal_date DESC, m.rowid DESC) AS rn,
                        COUNT(*) OVER (PARTITION BY m.account_id, m.thread_id) AS cnt,
                        MAX(m.is_unread)  OVER (PARTITION BY m.account_id, m.thread_id) AS any_unread,
                        MAX(m.is_starred) OVER (PARTITION BY m.account_id, m.thread_id) AS any_starred
                 FROM messages m
-                WHERE (?1 IS NULL OR m.account_id = ?1)
-                  AND m.thread_id IN (SELECT tid FROM hits)
-                  AND (?2 = '' OR m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?2))
+                JOIN hits h ON h.acct = m.account_id AND h.tid = m.thread_id
+                WHERE (?2 = '' OR m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?2))
                   AND (?4 IS NULL OR m.is_unread = ?4)
                   AND (?5 = 0 OR m.is_starred = 1)
                   AND (?6 = 0 OR m.has_attachments = 1)
@@ -1203,9 +1342,10 @@ impl Store {
                                     AND ml.label_id IN ('SPAM', 'TRASH'))
              )
              SELECT thread_id, id, subject, from_name, from_email, snippet, internal_date,
-                    cnt, is_unread, is_starred, otp_code, account_id,
-                    EXISTS (SELECT 1 FROM message_labels mi WHERE mi.account_id = lm.account_id AND mi.label_id = 'IMPORTANT'
-                       AND mi.message_id IN (SELECT id FROM messages t WHERE t.account_id = lm.account_id AND t.thread_id = lm.thread_id))
+                    cnt, any_unread, any_starred, otp_code, account_id,
+                    EXISTS (SELECT 1 FROM message_labels mi
+                            JOIN messages t ON t.account_id = mi.account_id AND t.id = mi.message_id
+                            WHERE mi.account_id = lm.account_id AND mi.label_id = 'IMPORTANT' AND t.thread_id = lm.thread_id)
              FROM lm WHERE rn = 1
              ORDER BY internal_date DESC, account_id, thread_id",
         )?;
@@ -1232,8 +1372,9 @@ impl Store {
         let json = serde_json::to_string(message_ids).unwrap_or_else(|_| "[]".into());
         let mut stmt = self.conn.prepare_cached(
             "WITH lm AS (
-                SELECT m.*,
-                       ROW_NUMBER() OVER (PARTITION BY m.thread_id ORDER BY m.internal_date DESC) AS rn,
+                SELECT m.id, m.account_id, m.thread_id, m.subject, m.from_name, m.from_email,
+                       m.snippet, m.internal_date, m.otp_code,
+                       ROW_NUMBER() OVER (PARTITION BY m.thread_id ORDER BY m.internal_date DESC, m.rowid DESC) AS rn,
                        COUNT(*)     OVER (PARTITION BY m.thread_id) AS cnt,
                        MAX(m.is_unread)  OVER (PARTITION BY m.thread_id) AS any_unread,
                        MAX(m.is_starred) OVER (PARTITION BY m.thread_id) AS any_starred
@@ -1243,8 +1384,9 @@ impl Store {
              )
              SELECT thread_id, id, subject, from_name, from_email, snippet, internal_date,
                     cnt, any_unread, any_starred, otp_code, account_id,
-                    EXISTS (SELECT 1 FROM message_labels mi WHERE mi.account_id = lm.account_id AND mi.label_id = 'IMPORTANT'
-                       AND mi.message_id IN (SELECT id FROM messages t WHERE t.account_id = lm.account_id AND t.thread_id = lm.thread_id))
+                    EXISTS (SELECT 1 FROM message_labels mi
+                            JOIN messages t ON t.account_id = mi.account_id AND t.id = mi.message_id
+                            WHERE mi.account_id = lm.account_id AND mi.label_id = 'IMPORTANT' AND t.thread_id = lm.thread_id)
              FROM lm WHERE rn = 1
              ORDER BY internal_date DESC",
         )?;
@@ -1324,8 +1466,37 @@ impl Store {
                 })
             })?
             .collect::<Result<Vec<_>>>()?;
-        for m in &mut rows {
-            m.attachments = self.attachments(account_id, &m.id, false)?;
+        if !rows.is_empty() {
+            let mut att_stmt = self.conn.prepare_cached(
+                "SELECT a.message_id, a.part, a.filename, a.mime, a.size, a.inline, a.stored
+                 FROM attachments a
+                 JOIN messages m ON m.account_id = a.account_id AND m.id = a.message_id
+                 WHERE m.account_id = ?1 AND m.thread_id = ?2 AND a.inline = 0
+                 ORDER BY a.message_id, a.part",
+            )?;
+            let mut by_msg: std::collections::HashMap<String, Vec<AttachmentRow>> = std::collections::HashMap::new();
+            let att_rows = att_stmt.query_map(params![account_id, thread_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    AttachmentRow {
+                        part: r.get(1)?,
+                        filename: r.get(2)?,
+                        mime: r.get(3)?,
+                        size: r.get(4)?,
+                        inline: r.get(5)?,
+                        stored: r.get(6)?,
+                    },
+                ))
+            })?;
+            for item in att_rows {
+                let (mid, att) = item?;
+                by_msg.entry(mid).or_default().push(att);
+            }
+            for m in &mut rows {
+                if let Some(atts) = by_msg.remove(&m.id) {
+                    m.attachments = atts;
+                }
+            }
         }
         Ok(rows)
     }
@@ -2171,5 +2342,151 @@ mod tests {
         let res_name = s.search_contacts(Some(a.id), "best", 10).unwrap();
         assert_eq!(res_name.len(), 1);
         assert_eq!(res_name[0].email, "friend@example.com");
+    }
+
+    #[test]
+    fn list_threads_pushdown_and_search_thread_aggregates() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a1 = s.upsert_account("one@example.com", 1).unwrap().id;
+        let a2 = s.upsert_account("two@example.com", 1).unwrap().id;
+
+        // Thread with an older unread+starred message and a newer read message.
+        s.upsert_message(a1, &msg("m1", "t1", 10, &["INBOX", "UNREAD", "STARRED"], "alpha topic"))
+            .unwrap();
+        s.upsert_message(a1, &msg("m2", "t1", 20, &["INBOX", "IMPORTANT"], "alpha topic"))
+            .unwrap();
+        // Second account using the same thread_id must stay isolated.
+        s.upsert_message(a2, &msg("m3", "t1", 30, &["INBOX"], "alpha topic"))
+            .unwrap();
+        // Promotions thread for category tab check.
+        s.upsert_message(a1, &msg("m4", "t2", 15, &["INBOX", "CATEGORY_PROMOTIONS"], "promo"))
+            .unwrap();
+
+        let unified = s.list_threads(None, "INBOX", 10, 0).unwrap();
+        assert_eq!(unified.len(), 3);
+        assert_eq!(unified[0].account_id, a2);
+        let t1_a1 = unified
+            .iter()
+            .find(|r| r.account_id == a1 && r.thread_id == "t1")
+            .unwrap();
+        assert_eq!(t1_a1.message_count, 2);
+        assert!(t1_a1.unread, "thread is unread if any message is unread");
+        assert!(t1_a1.starred, "thread is starred if any message is starred");
+        assert!(t1_a1.important, "thread is important if any message is important");
+
+        // Pagination
+        let page2 = s.list_threads(None, "INBOX", 1, 1).unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!((page2[0].account_id, page2[0].thread_id.as_str()), (a1, "t1"));
+        let page3 = s.list_threads(None, "INBOX", 1, 2).unwrap();
+        assert_eq!(page3.len(), 1);
+        assert_eq!(page3[0].thread_id, "t2");
+
+        // Category filter
+        let primary = s
+            .list_threads_in(Some(a1), "INBOX", Some("CATEGORY_PERSONAL"), 10, 0)
+            .unwrap();
+        assert_eq!(primary.len(), 1);
+        assert_eq!(primary[0].thread_id, "t1");
+
+        // Search must also report thread-level unread/starred and isolate accounts.
+        let hits = s.search_page(None, "alpha", 10, 0).unwrap();
+        assert_eq!(hits.len(), 2);
+        let hit_a1 = hits.iter().find(|r| r.account_id == a1).unwrap();
+        assert!(hit_a1.unread);
+        assert!(hit_a1.starred);
+        assert!(hit_a1.important);
+        let hit_a2 = hits.iter().find(|r| r.account_id == a2).unwrap();
+        assert!(!hit_a2.unread);
+    }
+
+    #[test]
+    fn get_thread_batches_non_inline_attachments() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = s.upsert_account("a@example.com", 1).unwrap().id;
+
+        let mut m1 = msg("m1", "t1", 10, &["INBOX"], "files");
+        m1.has_attachments = true;
+        m1.attachments = vec![
+            NewAttachment {
+                part: 0,
+                filename: "inline.png".into(),
+                mime: "image/png".into(),
+                size: 100,
+                inline: true,
+                content_id: Some("cid1".into()),
+                ..Default::default()
+            },
+            NewAttachment {
+                part: 1,
+                filename: "doc1.pdf".into(),
+                mime: "application/pdf".into(),
+                size: 500,
+                ..Default::default()
+            },
+        ];
+        let mut m2 = msg("m2", "t1", 20, &["INBOX"], "files");
+        m2.has_attachments = true;
+        m2.attachments = vec![NewAttachment {
+            part: 0,
+            filename: "doc2.pdf".into(),
+            mime: "application/pdf".into(),
+            size: 700,
+            ..Default::default()
+        }];
+        s.upsert_message(a, &m1).unwrap();
+        s.upsert_message(a, &m2).unwrap();
+
+        let thread = s.get_thread(a, "t1").unwrap();
+        assert_eq!(thread.len(), 2);
+        assert_eq!(thread[0].attachments.len(), 1);
+        assert_eq!(thread[0].attachments[0].filename, "doc1.pdf");
+        assert_eq!(thread[1].attachments.len(), 1);
+        assert_eq!(thread[1].attachments[0].filename, "doc2.pdf");
+    }
+
+    #[test]
+    fn lru_body_eviction_and_maintenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        let mut s = Store::open(&path).unwrap();
+        let a = s.upsert_account("a@example.com", 1).unwrap().id;
+        let big_body = "x".repeat(40_000);
+
+        for (id, tid, date, labels) in [
+            ("m_old", "t_old", 100, vec!["INBOX"]),
+            ("m_touched", "t_touched", 200, vec!["INBOX"]),
+            ("m_starred", "t_starred", 50, vec!["INBOX", "STARRED"]),
+            ("m_unread", "t_unread", 60, vec!["INBOX", "UNREAD"]),
+            ("m_recent", "t_recent", 10_000, vec!["INBOX"]),
+        ] {
+            let mut m = msg(id, tid, date, &labels, &format!("Subj {id}"));
+            m.body_text = big_body.clone();
+            m.body_html = Some(format!("<p>{big_body}</p>"));
+            s.upsert_message(a, &m).unwrap();
+        }
+        // Touch m_touched so m_old is strictly least-recently-opened.
+        s.touch_thread(a, "t_touched", 5_000).unwrap();
+
+        // Force budget low enough to evict old read non-starred bodies.
+        let evicted = s.evict_bodies_to_budget(50_000, 9_000).unwrap();
+        assert_eq!(
+            evicted, 2,
+            "both m_old and m_touched should evict while protected rows stay"
+        );
+
+        assert!(!s.message_body(a, "m_old").unwrap().unwrap().3);
+        assert!(!s.message_body(a, "m_touched").unwrap().unwrap().3);
+        assert!(s.message_body(a, "m_starred").unwrap().unwrap().3, "starred preserved");
+        assert!(s.message_body(a, "m_unread").unwrap().unwrap().3, "unread preserved");
+        assert!(s.message_body(a, "m_recent").unwrap().unwrap().3, "recent preserved");
+
+        // Metadata + FTS search on subject still works after body eviction.
+        assert_eq!(s.search(Some(a), "Subj m_old", 10).unwrap().len(), 1);
+        assert!(s.quick_check().unwrap());
+        s.rebuild_fts().unwrap();
+        s.shrink_memory().unwrap();
+        let (before, after) = s.compact_cache().unwrap();
+        assert!(after <= before);
     }
 }

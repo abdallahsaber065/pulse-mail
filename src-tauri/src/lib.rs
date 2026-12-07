@@ -42,6 +42,8 @@ pub struct AppState {
     pub pending_open: Mutex<Option<window::OpenTarget>>,
     pub destroy_on_close: AtomicBool,
     pub images: render::proxy::ImageProxy,
+    /// Bounded LRU cache of rendered email frame documents.
+    pub render_cache: Mutex<commands::mail::RenderCache>,
     /// Attachments kept on this PC (see `files`).
     pub files_dir: PathBuf,
 }
@@ -198,6 +200,7 @@ async fn resume_watch(app: AppHandle) {
         );
         if let Some(state) = app.try_state::<AppState>() {
             for c in state.syncs.lock().await.values() {
+                c.reconnect_imap();
                 c.sync_now(false);
             }
         }
@@ -271,6 +274,7 @@ pub fn run() {
                 pending_open: Mutex::new(None),
                 destroy_on_close: AtomicBool::new(destroy_on_close),
                 images: render::proxy::ImageProxy::new(),
+                render_cache: Mutex::new(commands::mail::RenderCache::default()),
                 files_dir: data_dir.join("attachments"),
             });
 
@@ -335,6 +339,9 @@ pub fn run() {
             commands::set_autostart,
             commands::load_thread,
             commands::modify_thread,
+            commands::compact_cache,
+            commands::evict_cache,
+            commands::rebuild_search_index,
             commands::selection::create_selection,
             commands::selection::selection_members,
             commands::selection::mark_selection_read,

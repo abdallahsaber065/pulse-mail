@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt as _;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenderedMessage {
     #[serde(flatten)]
@@ -18,6 +18,66 @@ pub struct RenderedMessage {
     sender: String,
     /// The sender is on the "always show images" list.
     sender_allowed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RenderKey {
+    account_id: i64,
+    message_id: String,
+    dark: bool,
+    original_colors: bool,
+    include_remote: bool,
+}
+
+/// Bounded LRU cache of sanitized message frames (never holds > 24 entries or > 512 KB/entry).
+#[derive(Default)]
+pub struct RenderCache {
+    order: std::collections::VecDeque<RenderKey>,
+    entries: std::collections::HashMap<RenderKey, RenderedMessage>,
+}
+
+impl RenderCache {
+    const MAX_ENTRIES: usize = 24;
+    const MAX_DOC_BYTES: usize = 512 * 1024;
+
+    fn get(&mut self, key: &RenderKey) -> Option<RenderedMessage> {
+        let hit = self.entries.get(key).cloned()?;
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.clone());
+        Some(hit)
+    }
+
+    fn insert(&mut self, key: RenderKey, val: RenderedMessage) {
+        if val.rendered.srcdoc.len() > Self::MAX_DOC_BYTES {
+            return;
+        }
+        if self.entries.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        } else if self.order.len() >= Self::MAX_ENTRIES
+            && let Some(old) = self.order.pop_front()
+        {
+            self.entries.remove(&old);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, val);
+    }
+
+    pub fn invalidate_message(&mut self, account_id: i64, message_id: &str) {
+        self.order
+            .retain(|k| !(k.account_id == account_id && k.message_id == message_id));
+        self.entries
+            .retain(|k, _| !(k.account_id == account_id && k.message_id == message_id));
+    }
+
+    pub fn invalidate_account(&mut self, account_id: i64) {
+        self.order.retain(|k| k.account_id != account_id);
+        self.entries.retain(|k, _| k.account_id != account_id);
+    }
+
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.entries.clear();
+    }
 }
 
 fn account_id(state: &AppState, account_id: Option<i64>) -> CmdResult<i64> {
@@ -37,9 +97,9 @@ pub async fn render_message(
 ) -> CmdResult<RenderedMessage> {
     validate::gmail_id(&message_id)?;
     let account = self::account_id(&state, account_id)?;
-    let (from, html, text, inline, always, original, allowed) = {
+    let (from, html, text, body_loaded, inline, always, original, allowed) = {
         let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((from, html, text, _)) = store.message_body(account, &message_id)? else {
+        let Some((from, html, text, body_loaded)) = store.message_body(account, &message_id)? else {
             return Err(CmdError::new("That message isn't available."));
         };
         let inline = store.inline_images(account, &message_id)?;
@@ -48,12 +108,27 @@ pub async fn render_message(
             from,
             html,
             text,
+            body_loaded,
             inline,
             prefs::get(&store, "images") == "always",
             prefs::get(&store, "email_dark") == "original",
             allowed,
         )
     };
+    let include_remote = show_images || allowed || always;
+    let cache_key = RenderKey {
+        account_id: account,
+        message_id: message_id.clone(),
+        dark,
+        original_colors: original,
+        include_remote,
+    };
+    if body_loaded {
+        let mut cache = state.render_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.get(&cache_key) {
+            return Ok(cached);
+        }
+    }
     let opts = RenderOptions {
         dark,
         original_colors: original,
@@ -65,7 +140,7 @@ pub async fn render_message(
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
                 res.cids.insert(cid, format!("data:{mime};base64,{b64}"));
             }
-            if show_images || allowed || always {
+            if include_remote {
                 let scan = render::scan(&html);
                 if !scan.remote.is_empty() {
                     res.images = state.images.fetch_all(&scan.remote).await;
@@ -80,11 +155,19 @@ pub async fn render_message(
         }
         None => render::render_text(&text, opts),
     };
-    Ok(RenderedMessage {
+    let out = RenderedMessage {
         rendered,
         sender: from,
         sender_allowed: allowed,
-    })
+    };
+    if body_loaded {
+        state
+            .render_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, out.clone());
+    }
+    Ok(out)
 }
 
 /// Add/remove a sender from the "always show images" list.
@@ -102,6 +185,11 @@ pub fn set_image_sender(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .set_images_allowed(account, &email, allowed)?;
+    state
+        .render_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .invalidate_account(account);
     Ok(())
 }
 
@@ -116,6 +204,9 @@ pub fn set_pref(state: State<'_, AppState>, key: String, value: String) -> CmdRe
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .set_setting(&key, &value)?;
+    if matches!(key.as_str(), "images" | "email_dark") {
+        state.render_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
     Ok(())
 }
 
@@ -363,5 +454,72 @@ mod tests {
         std::fs::write(&a, b"1").unwrap();
         let b = unique_path(dir.path(), "r.pdf");
         assert_eq!(b.file_name().unwrap(), "r (1).pdf");
+    }
+
+    #[test]
+    fn render_cache_evicts_and_invalidates() {
+        let mut cache = RenderCache::default();
+        let make_val = |len: usize| RenderedMessage {
+            rendered: Rendered {
+                srcdoc: "x".repeat(len),
+                ..Default::default()
+            },
+            sender: "a@example.com".into(),
+            sender_allowed: false,
+        };
+        // Oversized docs are not cached.
+        let big_key = RenderKey {
+            account_id: 1,
+            message_id: "big".into(),
+            dark: false,
+            original_colors: false,
+            include_remote: false,
+        };
+        cache.insert(big_key.clone(), make_val(RenderCache::MAX_DOC_BYTES + 1));
+        assert!(cache.get(&big_key).is_none());
+
+        // Fill up to MAX_ENTRIES and check LRU eviction.
+        for i in 0..RenderCache::MAX_ENTRIES {
+            let k = RenderKey {
+                account_id: 1,
+                message_id: format!("m{i}"),
+                dark: false,
+                original_colors: false,
+                include_remote: false,
+            };
+            cache.insert(k, make_val(16));
+        }
+        // Touch m0 so m1 becomes LRU.
+        let k0 = RenderKey {
+            account_id: 1,
+            message_id: "m0".into(),
+            dark: false,
+            original_colors: false,
+            include_remote: false,
+        };
+        assert!(cache.get(&k0).is_some());
+        let k_extra = RenderKey {
+            account_id: 2,
+            message_id: "m_extra".into(),
+            dark: false,
+            original_colors: false,
+            include_remote: false,
+        };
+        cache.insert(k_extra.clone(), make_val(16));
+        let k1 = RenderKey {
+            account_id: 1,
+            message_id: "m1".into(),
+            dark: false,
+            original_colors: false,
+            include_remote: false,
+        };
+        assert!(cache.get(&k1).is_none(), "m1 should be evicted as LRU");
+        assert!(cache.get(&k0).is_some(), "m0 was recently read");
+
+        cache.invalidate_message(1, "m0");
+        assert!(cache.get(&k0).is_none());
+        assert!(cache.get(&k_extra).is_some());
+        cache.invalidate_account(2);
+        assert!(cache.get(&k_extra).is_none());
     }
 }

@@ -609,6 +609,18 @@ export async function handle(cmd: string, args?: Record<string, unknown>): Promi
     case "set_autostart":
       status.autostart = Boolean(args?.enabled);
       return status.autostart;
+    case "compact_cache": {
+      const before = status.dbBytes;
+      status.dbBytes = Math.round(before * 0.92);
+      return { beforeBytes: before, afterBytes: status.dbBytes, evicted: 0, healthy: true };
+    }
+    case "evict_cache": {
+      const before = status.dbBytes;
+      status.dbBytes = Math.round(before * 0.78);
+      return { beforeBytes: before, afterBytes: status.dbBytes, evicted: 42, healthy: true };
+    }
+    case "rebuild_search_index":
+      return;
     default:
       return;
   }

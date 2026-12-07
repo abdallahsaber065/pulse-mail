@@ -63,6 +63,13 @@ export interface AccountStorage {
   filesBytes: number;
 }
 
+export interface CacheMaintenanceResult {
+  beforeBytes: number;
+  afterBytes: number;
+  evicted: number;
+  healthy: boolean;
+}
+
 export interface Account {
   id: number;
   email: string;

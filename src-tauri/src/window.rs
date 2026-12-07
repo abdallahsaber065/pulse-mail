@@ -93,12 +93,14 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
                 } else {
                     let _ = window.hide();
                 }
+                schedule_idle_trim(window.app_handle());
             }
             // destroy: let it close; RunEvent::ExitRequested keeps the app alive.
         }
         WindowEvent::Focused(false) => {
             if window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(true) {
                 let _ = window.emit("window-visibility", false);
+                schedule_idle_trim(window.app_handle());
             }
         }
         WindowEvent::Focused(true) => {
@@ -106,4 +108,32 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         }
         _ => {}
     }
+}
+
+/// After the main window stays hidden/minimized for 2 minutes, clear the
+/// in-memory frame cache and ask SQLite to release spare page-cache memory.
+fn schedule_idle_trim(app: &AppHandle) {
+    static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        PENDING.store(false, Ordering::Release);
+        let still_hidden = app
+            .get_webview_window(MAIN)
+            .is_none_or(|w| !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(false));
+        if !still_hidden {
+            return;
+        }
+        if let Some(state) = app.try_state::<AppState>() {
+            state.render_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let store = state.store.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let _ = store.lock().unwrap_or_else(|e| e.into_inner()).shrink_memory();
+            })
+            .await;
+        }
+    });
 }

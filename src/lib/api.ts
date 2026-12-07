@@ -8,6 +8,7 @@ import type {
   AccountStorage,
   Activity,
   AttachmentData,
+  CacheMaintenanceResult,
   ComposeInit,
   ComposeMode,
   UpdateAvail,
@@ -134,6 +135,9 @@ export const api = {
   updateInstall: () => call<void>("update_install"),
   setDestroyOnClose: (enabled: boolean) => call<void>("set_destroy_on_close", { enabled }),
   setAutostart: (enabled: boolean) => call<boolean>("set_autostart", { enabled }),
+  compactCache: () => call<CacheMaintenanceResult>("compact_cache"),
+  evictCache: (targetMb: number | null = null) => call<CacheMaintenanceResult>("evict_cache", { targetMb }),
+  rebuildSearchIndex: () => call<void>("rebuild_search_index"),
 };
 
 type Unlisten = () => void;

@@ -93,6 +93,7 @@ impl SyncError {
 /// Handle to a running engine.
 pub struct SyncController {
     pub wake: Arc<Notify>,
+    pub imap_reconnect: Arc<Notify>,
     engine: Arc<Engine>,
     tasks: Vec<tauri::async_runtime::JoinHandle<()>>,
 }
@@ -104,7 +105,15 @@ impl SyncController {
         if manual {
             self.engine.manual.store(true, Ordering::SeqCst);
         }
+        if !self.engine.status.imap_connected() {
+            self.imap_reconnect.notify_one();
+        }
         self.wake.notify_one();
+    }
+
+    /// Interrupt IMAP IDLE backoff immediately (e.g. after sleep/wake).
+    pub fn reconnect_imap(&self) {
+        self.imap_reconnect.notify_one();
     }
 
     pub fn engine(&self) -> Arc<Engine> {
@@ -132,6 +141,7 @@ pub fn spawn(
     status: Arc<StatusCell>,
 ) -> SyncController {
     let wake = Arc::new(Notify::new());
+    let imap_reconnect = Arc::new(Notify::new());
     let files_dir = app
         .path()
         .app_data_dir()
@@ -161,10 +171,11 @@ pub fn spawn(
     });
     let (e, w) = (engine.clone(), wake.clone());
     let main = tauri::async_runtime::spawn(async move { e.run(w).await });
-    let w = wake.clone();
-    let idle = tauri::async_runtime::spawn(async move { imap_idle::run(tokens, w, status).await });
+    let (w, r) = (wake.clone(), imap_reconnect.clone());
+    let idle = tauri::async_runtime::spawn(async move { imap_idle::run(tokens, w, r, status).await });
     SyncController {
         wake,
+        imap_reconnect,
         engine,
         tasks: vec![main, idle],
     }
@@ -799,8 +810,22 @@ impl Engine {
         // The account's range is the one download setting: full messages for
         // everything in it (ADR 0019).
         let since = Self::window_since(&window);
-        let over_budget = |me: &Self| -> Result<bool, SyncError> {
-            me.db(|s| Ok(s.db_size()? + s.stored_attachment_bytes(None)? >= budget))
+        let mut evicted_once = false;
+        let over_budget = |me: &Self, evicted: &mut bool| -> Result<bool, SyncError> {
+            let over = me.db(|s| Ok(s.db_size()? + s.stored_attachment_bytes(None)? >= budget))?;
+            if over && !*evicted {
+                *evicted = true;
+                let keep_after = now_ms() - 30 * 86_400_000;
+                let n = me.db(|s| s.evict_bodies_to_budget(budget, keep_after))?;
+                if n > 0 {
+                    tracing::info!(evicted = n, "evicted old bodies to fit storage budget");
+                    if let Some(st) = me.app.try_state::<crate::AppState>() {
+                        st.render_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    }
+                    return me.db(|s| Ok(s.db_size()? + s.stored_attachment_bytes(None)? >= budget));
+                }
+            }
+            Ok(over)
         };
         let file_limit = crate::files::limit(&a);
 
@@ -817,7 +842,7 @@ impl Engine {
                     if self.halted() {
                         return Ok(());
                     }
-                    if over_budget(self.as_ref())? {
+                    if over_budget(self.as_ref(), &mut evicted_once)? {
                         self.status.log(
                             "warn",
                             "Storage budget reached: older messages will download when you open them",
@@ -841,7 +866,7 @@ impl Engine {
             if !pending.is_empty() {
                 self.hist_begin(&window, "files", 0, pending.len() as u32);
                 for chunk in pending.chunks(20) {
-                    if over_budget(self.as_ref())? {
+                    if over_budget(self.as_ref(), &mut evicted_once)? {
                         self.status.log(
                             "warn",
                             "Storage budget reached: other attachments download when you open them",
@@ -912,6 +937,12 @@ impl Engine {
         let bytes = raw.decode_raw().unwrap_or_default();
         let m = mime::to_new_message(raw, &bytes);
         self.db(|s| s.upsert_message(self.account_id, &m))?;
+        if let Some(st) = self.app.try_state::<crate::AppState>() {
+            st.render_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate_message(self.account_id, &m.id);
+        }
         if m.has_attachments {
             crate::files::save_from_raw(&self.files_dir, &self.store, a, &m.id, &bytes);
         }

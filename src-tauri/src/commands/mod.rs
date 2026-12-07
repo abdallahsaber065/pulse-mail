@@ -535,30 +535,35 @@ fn rescan_otp_if_needed(app: &AppHandle) {
 /// Labels of one account; with `account_id` None and several accounts, the
 /// unified view: system labels with counts summed across accounts.
 #[tauri::command]
-pub fn list_labels(state: State<'_, AppState>, account_id: Option<i64>) -> CmdResult<Vec<LabelRow>> {
-    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(id) = account_id {
-        return Ok(store.list_labels(id)?);
-    }
-    match store.accounts()?.as_slice() {
-        [] => Ok(Vec::new()),
-        [only] => Ok(store.list_labels(only.id)?),
-        many => {
-            let mut merged: Vec<LabelRow> = Vec::new();
-            for a in many {
-                for l in store.list_labels(a.id)? {
-                    match merged.iter_mut().find(|m| m.id == l.id) {
-                        Some(m) => {
-                            m.unread += l.unread;
-                            m.total += l.total;
+pub async fn list_labels(state: State<'_, AppState>, account_id: Option<i64>) -> CmdResult<Vec<LabelRow>> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = account_id {
+            return Ok(store.list_labels(id)?);
+        }
+        match store.accounts()?.as_slice() {
+            [] => Ok(Vec::new()),
+            [only] => Ok(store.list_labels(only.id)?),
+            many => {
+                let mut merged: Vec<LabelRow> = Vec::new();
+                for a in many {
+                    for l in store.list_labels(a.id)? {
+                        match merged.iter_mut().find(|m| m.id == l.id) {
+                            Some(m) => {
+                                m.unread += l.unread;
+                                m.total += l.total;
+                            }
+                            None => merged.push(l),
                         }
-                        None => merged.push(l),
                     }
                 }
+                Ok(merged)
             }
-            Ok(merged)
         }
-    }
+    })
+    .await
+    .map_err(|_| CmdError::new("Labels didn't load. Try again."))?
 }
 
 /// Threads in a label. `account_id` None = every account (unified inbox).
@@ -731,7 +736,81 @@ pub fn get_thread(
     validate::gmail_id(&thread_id)?;
     let id = resolve_account(&state, account_id)?.id;
     let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(store.get_thread(id, &thread_id)?)
+    let rows = store.get_thread(id, &thread_id)?;
+    if !rows.is_empty() {
+        let _ = store.touch_thread(id, &thread_id, now_ms());
+    }
+    Ok(rows)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheMaintenanceResult {
+    pub before_bytes: i64,
+    pub after_bytes: i64,
+    pub evicted: usize,
+    pub healthy: bool,
+}
+
+/// Checkpoint WAL, VACUUM freed pages, and verify SQLite integrity.
+#[tauri::command]
+pub async fn compact_cache(state: State<'_, AppState>) -> CmdResult<CacheMaintenanceResult> {
+    state.render_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        let (before_bytes, after_bytes) = store.compact_cache()?;
+        let healthy = store.quick_check()?;
+        Ok(CacheMaintenanceResult {
+            before_bytes,
+            after_bytes,
+            evicted: 0,
+            healthy,
+        })
+    })
+    .await
+    .map_err(|_| CmdError::new("Couldn't compact the local cache."))?
+}
+
+/// Free space by evicting least-recently-opened read, non-starred message bodies
+/// older than 30 days (or until storage fits within budget), then compact.
+#[tauri::command]
+pub async fn evict_cache(state: State<'_, AppState>, target_mb: Option<i64>) -> CmdResult<CacheMaintenanceResult> {
+    state.render_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+        let before_bytes = store.db_size()?;
+        let budget_mb = target_mb
+            .filter(|&mb| mb >= 0)
+            .unwrap_or_else(|| crate::prefs::get_num(&store, "storage_budget_mb") as i64);
+        let budget_bytes = budget_mb.saturating_mul(1024 * 1024);
+        let keep_after = now_ms() - 30 * 86_400_000;
+        let evicted = store.evict_bodies_to_budget(budget_bytes, keep_after)?;
+        let after_bytes = store.db_size()?;
+        let healthy = store.quick_check()?;
+        Ok(CacheMaintenanceResult {
+            before_bytes,
+            after_bytes,
+            evicted,
+            healthy,
+        })
+    })
+    .await
+    .map_err(|_| CmdError::new("Couldn't free up space right now."))?
+}
+
+/// Rebuild the local FTS5 full-text search index from cached messages.
+#[tauri::command]
+pub async fn rebuild_search_index(state: State<'_, AppState>) -> CmdResult<()> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        store.rebuild_fts()?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| CmdError::new("Couldn't rebuild the search index."))?
 }
 
 /// Check for mail now. `manual` (default true) = the user asked, so the UI
