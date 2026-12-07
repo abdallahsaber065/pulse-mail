@@ -1,14 +1,14 @@
 # Status: what works today
 
-## Current Release: v0.4.1 (2026-10-27)
+## Current Release: v0.5.0 (2026-12-07)
 
-Release highlights since v0.4.0 (full list in [CHANGELOG.md](../CHANGELOG.md)):
-official installers embed this project's Google Desktop client so Sign in
-with Google works without your own Cloud project; a public site
-(privacy/terms) at https://pulsemail.abdallahsaber.eu.cc/; demo
-mailbox for contributors (`pnpm dev`). Windows remains the daily-driver
-platform; macOS and Linux are experimental (see the release table in
-[README.md](../README.md)).
+Release highlights since v0.4.4 (full list in [CHANGELOG.md](../CHANGELOG.md)):
+WAL read/write separation, per-account background action queue, batch triage,
+smart OTP auto-mark-read, custom label creation & picker, split-pane
+auto-advance & prefetching, cache eviction/maintenance, and a state-machine
+in-app updater with download progress and Restart & install. Windows remains
+the daily-driver platform; macOS (Apple Silicon) and Linux are experimental
+(see the release table in [README.md](../README.md)).
 
 - **v0.4.1 launch (2026-10-27):** README is conversion-oriented (GIF,
   downloads, OAuth user-cap). `pnpm dev` still uses the in-process mock;

@@ -364,7 +364,7 @@ const status: AppStatus = {
   autostart: true,
   notifications: "all",
   dataDir: "%APPDATA%\\com.abdallah.pulsemail",
-  version: "0.4.4",
+  version: "0.5.0",
   prefs: {
     images: "ask",
     email_dark: "smart",
@@ -382,7 +382,7 @@ const status: AppStatus = {
   },
 };
 
-const MOCK_UPDATE_VERSION = "0.5.0";
+const MOCK_UPDATE_VERSION = "0.5.1";
 const MOCK_UPDATE_BYTES = 9_400_000;
 const MOCK_UPDATE_NOTES = `### Highlights
 - Instant local-first actions powered by SQLite WAL separation and background sync queue

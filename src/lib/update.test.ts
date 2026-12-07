@@ -30,12 +30,12 @@ describe("in-app updater helpers and mock lifecycle", () => {
       await handle("set_pref", { key: "update_auto_download", value: "0" });
       const avail = (await handle("update_check")) as UpdateState;
       expect(avail.phase).toBe("available");
-      expect(avail.version).toBe("0.5.0");
+      expect(avail.version).toBe("0.5.1");
       expect(avail.releaseUrl).toMatch(/^https:\/\/github\.com\/abdallahsaber065\/pulse-mail\/releases\/tag\/v/);
 
       // Dismiss version keeps Settings state while marking dismissedVersion
-      const dismissed = (await handle("update_dismiss", { version: "0.5.0" })) as UpdateState;
-      expect(dismissed.dismissedVersion).toBe("0.5.0");
+      const dismissed = (await handle("update_dismiss", { version: "0.5.1" })) as UpdateState;
+      expect(dismissed.dismissedVersion).toBe("0.5.1");
 
       // Explicit manual download transitions downloading -> ready
       const dl = (await handle("update_download")) as UpdateState;
@@ -51,7 +51,7 @@ describe("in-app updater helpers and mock lifecycle", () => {
       await handle("update_install");
       const done = (await handle("update_status")) as UpdateState;
       expect(done.phase).toBe("upToDate");
-      expect(done.currentVersion).toBe("0.5.0");
+      expect(done.currentVersion).toBe("0.5.1");
     } finally {
       unsub();
       await handle("set_pref", { key: "update_auto_download", value: "1" });
