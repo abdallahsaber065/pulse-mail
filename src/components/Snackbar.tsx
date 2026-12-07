@@ -56,7 +56,7 @@ export function SnackbarHost() {
   onCleanup(() => clearTimeout(timer));
 
   return (
-    <div class="pointer-events-none fixed bottom-6 left-6 z-[70]" aria-live="polite">
+    <div class="pointer-events-none fixed bottom-5 left-4 z-[70] md:left-[268px]" aria-live="polite">
       <Show when={head()} keyed>
         {(s) => (
           <div

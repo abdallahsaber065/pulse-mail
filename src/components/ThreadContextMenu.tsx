@@ -83,6 +83,7 @@ export default function ThreadContextMenu(p: Props) {
   }) => (
     <button
       type="button"
+      role="menuitem"
       class={`flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-xs text-left transition-colors ${
         item.danger
           ? "text-danger hover:bg-danger/10"
@@ -183,6 +184,7 @@ export default function ThreadContextMenu(p: Props) {
           {(c) => (
             <button
               type="button"
+              role="menuitem"
               class="flex h-7 w-full items-center gap-2 rounded-lg px-2.5 text-xs text-left text-muted hover:bg-hover hover:text-text transition-colors"
               onClick={(e) => {
                 e.stopPropagation();
@@ -202,7 +204,7 @@ export default function ThreadContextMenu(p: Props) {
         <MenuItem
           icon="copy"
           label={`Copy Code: ${p.thread.otpCode}`}
-          shortcut="c"
+          shortcut="Shift+C"
           onClick={() => {
             if (p.onCopyCode) p.onCopyCode(p.thread.otpCode!);
             else copyText(p.thread.otpCode!, "Verification code copied");

@@ -1,4 +1,4 @@
-import { batch, createEffect, createMemo, createResource, createSignal, lazy, on, onCleanup, onMount, Show, Suspense } from "solid-js";
+import { batch, createEffect, createMemo, createResource, createSignal, ErrorBoundary, lazy, on, onCleanup, onMount, Show, Suspense } from "solid-js";
 import TopBar from "./components/TopBar";
 import Sidebar from "./components/Sidebar";
 import ThreadList, { type RowActions } from "./components/ThreadList";
@@ -989,6 +989,14 @@ export default function App() {
     if (isDemo && urlParams?.has("settings")) {
       setSettings(true);
     }
+    const idlePreload = window.requestIdleCallback?.(() => void import("./components/Compose")) ?? window.setTimeout(() => void import("./components/Compose"), 800);
+    onCleanup(() => {
+      if (typeof window.cancelIdleCallback === "function" && typeof idlePreload === "number") {
+        window.cancelIdleCallback(idlePreload);
+      } else {
+        window.clearTimeout(idlePreload);
+      }
+    });
     // Register cleanups synchronously (inside the owner), then do async work.
     let disposed = false;
     let unlisteners: (() => void)[] = [];
@@ -1187,12 +1195,12 @@ export default function App() {
         title: `No results for "${q}"`,
         hint:
           serverState() === "loading"
-            ? "Searching all of Gmail…"
+            ? isDemo ? "Searching the demo mailbox…" : "Searching all of Gmail…"
             : serverState() === "error"
-              ? "Couldn't reach Gmail, so only mail saved on this PC was searched."
+              ? `Couldn't reach ${isDemo ? "the demo mailbox" : "Gmail"}, so only mail saved on this PC was searched.`
               : serverState() === "idle"
-                ? "Searched the mail saved on this PC. Type at least two characters to also search Gmail."
-                : "Searched Gmail and the mail saved on this PC.",
+                ? `Searched the mail saved on this PC. Type at least two characters to also search ${isDemo ? "the demo mailbox" : "Gmail"}.`
+                : `Searched ${isDemo ? "the demo mailbox" : "Gmail"} and the mail saved on this PC.`,
       };
     if (label() === "INBOX") return { icon: "doneAll", title: "You're all caught up", hint: "New mail shows up here the moment it arrives." };
     const name = labelName(label(), labels().find((l) => l.id === label())?.name ?? label());
@@ -1373,6 +1381,7 @@ export default function App() {
           categoryCounts={categoryCounts()}
           current={label()}
           category={tabsOn() ? category() : null}
+          searching={searching()}
           collapsed={collapsed()}
           onCompose={() => newMessage()}
           onSelect={(id) => {
@@ -1396,7 +1405,7 @@ export default function App() {
                 count={selectionCount()} all={!!selection().all && selection().exceptions.size === 0}
                 disabled={!selectionReady()} selecting={selectingAll()} busy={bulkBusy()} progress={bulkProgress()}
                 scope={selection().all
-                  ? searching() && needsServer(searchQ()) ? "Selection covers loaded Gmail results only." : "Selection includes matching mail saved on this PC, including unloaded rows. New arrivals are excluded."
+                  ? searching() && needsServer(searchQ()) ? `Selection covers loaded ${isDemo ? "demo" : "Gmail"} results only.` : "Selection includes matching mail saved on this PC, including unloaded rows. New arrivals are excluded."
                   : "Select all matching conversations saved on this PC, including unloaded rows"}
                 onSelectAll={() => void checkAll()} onClear={clearSelection} onRead={() => void markSelected(true)} onUnread={() => void markSelected(false)}
                 onStop={() => { stopBulk = true; setBulkProgress("Stopping after this batch…"); }}
@@ -1408,18 +1417,18 @@ export default function App() {
                     fallback={
                       <span>
                         {serverState() === "error"
-                          ? "Couldn't reach Gmail · showing mail saved on this PC"
+                          ? `Couldn't reach ${isDemo ? "the demo mailbox" : "Gmail"} · showing mail saved on this PC`
                           : serverState() === "done"
-                            ? `${rows().length.toLocaleString()} loaded results from Gmail and this PC`
+                            ? `${rows().length.toLocaleString()} loaded results from ${isDemo ? "the demo mailbox" : "Gmail"} and this PC`
                             : "Results from this PC"}
                       </span>
                     }
                   >
                     <span class="inline-block size-3 animate-spin rounded-full border-2 border-primary border-t-transparent" />
-                    <span>Searching all of Gmail…</span>
+                    <span>{isDemo ? "Searching the demo mailbox…" : "Searching all of Gmail…"}</span>
                   </Show>
                   <Show when={serverState() === "error"}>
-                    <button class="rounded-full px-2 py-1 font-medium text-primary hover:bg-hover" onClick={() => setServerRetry((n) => n + 1)}>Retry Gmail search</button>
+                    <button class="rounded-full px-2 py-1 font-medium text-primary hover:bg-hover" onClick={() => setServerRetry((n) => n + 1)}>{isDemo ? "Retry search" : "Retry Gmail search"}</button>
                   </Show>
                 </div>
               </Show>
@@ -1449,6 +1458,7 @@ export default function App() {
                 selectionDisabled={bulkBusy() || selectingAll() || !selectionReady()}
                 viewKey={selectionScope()}
                 inInbox={inInbox()}
+                compactLayout={!!selected() && layout() === "right"}
                 onOpen={openThread}
                 onEndReached={loadMore}
                 onCopyCode={(c) => void copyCode(c)}
@@ -1480,6 +1490,7 @@ export default function App() {
                 <Reader
                   messages={messages()}
                   accountId={selectedAccount()}
+                  labels={labels()}
                   loading={msgLoading()}
                   error={bodyError()}
                   onRetry={() => {
@@ -1543,19 +1554,41 @@ export default function App() {
       </div>
       <Show when={compose()} keyed>
         {(c) => (
-          <Suspense fallback={<div role="status" class="fixed bottom-0 right-5 z-40 flex h-16 max-w-full items-center rounded-t-2xl bg-surface-high px-5 text-sm text-muted shadow-2xl">Opening message…</div>}>
-            <Compose
-              title={c.title}
-              initial={c.initial}
-              accountId={c.accountId}
-              accounts={accounts()}
-              canPickAccount={c.canPick}
-              startMaximized={c.startMaximized}
-              onSend={(d, a) => void sendDraft(d, a)}
-              onClose={closeCompose}
-              onDiscard={(d, a) => void discardCompose(d, a)}
-            />
-          </Suspense>
+          <ErrorBoundary
+            fallback={(err, reset) => (
+              <div role="alert" class="fixed bottom-0 right-5 z-40 flex h-16 max-w-full items-center gap-3 rounded-t-2xl bg-surface-high px-5 text-sm text-ink shadow-2xl">
+                <span>Couldn't open composer: {err instanceof Error ? err.message : "unknown error"}</span>
+                <button class="rounded-full px-2.5 py-1 text-xs font-medium text-primary hover:bg-hover" onClick={() => { reset(); setCompose(null); }}>Dismiss</button>
+              </div>
+            )}
+          >
+            <Suspense
+              fallback={
+                <div role="status" class="fixed bottom-0 right-5 z-40 flex h-16 max-w-full items-center gap-3 rounded-t-2xl bg-surface-high px-5 text-sm text-muted shadow-2xl">
+                  <span>Opening message…</span>
+                  <button
+                    aria-label="Cancel compose"
+                    class="grid size-7 place-items-center rounded-full text-muted hover:bg-hover hover:text-ink"
+                    onClick={() => setCompose(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+              }
+            >
+              <Compose
+                title={c.title}
+                initial={c.initial}
+                accountId={c.accountId}
+                accounts={accounts()}
+                canPickAccount={c.canPick}
+                startMaximized={c.startMaximized}
+                onSend={(d, a) => void sendDraft(d, a)}
+                onClose={closeCompose}
+                onDiscard={(d, a) => void discardCompose(d, a)}
+              />
+            </Suspense>
+          </ErrorBoundary>
         )}
       </Show>
       <Show when={palette()}>
@@ -1588,6 +1621,10 @@ export default function App() {
           onAccountNotify={(id, m) => void updateSetting(() => api.setNotifications(m, id))}
           onPauseHistory={(id, pause) => void pauseHistory(id, pause)}
           onAccountSettings={(id, st) => void updateSetting(() => api.setAccountSettings(id, st))}
+          onCacheUpdated={() => {
+            void refetchStatus();
+            setTick((n) => n + 1);
+          }}
         />
       </Show>
       <Show when={onboarding() && status()}>

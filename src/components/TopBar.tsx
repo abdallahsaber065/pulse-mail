@@ -115,7 +115,7 @@ export default function TopBar(p: Props) {
       {/* Search Input Container with Autocomplete and Syntax Guide */}
       <div
         ref={containerEl}
-        class="relative flex h-12 max-w-[720px] flex-1 items-center gap-1.5 rounded-full bg-search px-3 focus-within:bg-surface focus-within:shadow-md transition-shadow"
+        class="relative flex h-12 max-w-[720px] flex-1 items-center gap-1.5 rounded-full bg-search px-3 transition-shadow focus-within:bg-surface focus-within:shadow-md focus-within:ring-2 focus-within:ring-primary/40"
       >
         <span class="grid size-8 place-items-center text-muted">
           <Icon name="search" size={20} />
@@ -125,7 +125,7 @@ export default function TopBar(p: Props) {
             searchInputEl = el;
             p.searchRef(el);
           }}
-          class="selectable h-full flex-1 bg-transparent text-base text-text outline-none placeholder:text-muted"
+          class="no-ring selectable h-full flex-1 bg-transparent text-base text-text outline-none placeholder:text-muted"
           placeholder="Search mail (e.g. is:unread, from:google, category:primary)"
           value={p.query}
           onInput={(e) => {

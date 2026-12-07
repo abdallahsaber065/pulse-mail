@@ -21,29 +21,58 @@ export interface ShortcutHandlers {
   settings(): void;
 }
 
-export const SHORTCUTS: [string, string][] = [
-  ["j / k", "Next / previous conversation"],
-  ["Enter or o", "Open conversation"],
-  ["u or Esc", "Back to list"],
-  ["/", "Search mail"],
-  ["c", "Compose"],
-  ["r / a / f", "Reply / reply all / forward"],
-  ["Shift + c", "Copy verification code"],
-  ["e", "Archive"],
-  ["#", "Move to trash"],
-  ["!", "Report spam"],
-  ["s", "Star / unstar"],
-  ["Shift + i", "Mark as read"],
-  ["Shift + u", "Mark as unread"],
-  ["g then i", "Go to Inbox"],
-  ["g then s", "Go to Starred"],
-  ["g then t", "Go to Sent"],
-  ["g then d", "Go to Drafts"],
-  ["Shift + r", "Check mail now"],
-  [",", "Settings"],
-  ["Ctrl + k", "Command palette"],
-  ["?", "Show keyboard shortcuts"],
+export interface ShortcutGroup {
+  title: string;
+  items: [string, string][];
+}
+
+export const SHORTCUT_GROUPS: ShortcutGroup[] = [
+  {
+    title: "Navigation",
+    items: [
+      ["j / k", "Next / previous conversation"],
+      ["Enter or o", "Open conversation"],
+      ["u or Esc", "Back to list"],
+      ["g then i", "Go to Inbox"],
+      ["g then s", "Go to Starred"],
+      ["g then t", "Go to Sent"],
+      ["g then d", "Go to Drafts"],
+      ["Ctrl+1…9 / 0", "Switch account / All inboxes"],
+    ],
+  },
+  {
+    title: "Conversation",
+    items: [
+      ["e", "Archive"],
+      ["#", "Move to trash"],
+      ["!", "Report spam"],
+      ["s", "Star / unstar"],
+      ["l", "Apply labels"],
+      ["Shift+I / U", "Mark as read / unread"],
+      ["Shift+C", "Copy verification code"],
+    ],
+  },
+  {
+    title: "Compose & Search",
+    items: [
+      ["c", "Compose"],
+      ["r / a / f", "Reply / reply all / forward"],
+      ["Ctrl+Enter", "Send message"],
+      ["/", "Search mail"],
+    ],
+  },
+  {
+    title: "App",
+    items: [
+      ["Ctrl+K", "Command palette"],
+      ["Shift+R", "Check mail now"],
+      [",", "Settings"],
+      ["?", "Keyboard shortcuts"],
+    ],
+  },
 ];
+
+export const SHORTCUTS: [string, string][] = SHORTCUT_GROUPS.flatMap((g) => g.items);
 
 const GOTO: Record<string, string> = { i: "INBOX", s: "STARRED", t: "SENT", d: "DRAFT" };
 

@@ -4,6 +4,7 @@ import Icon from "./Icon";
 import Popover from "./ui/Popover";
 import { api } from "../lib/api";
 import { attachTotal, hasContent, MAX_ATTACH_TOTAL, sameContent, textToHtml } from "../lib/compose";
+import { formatRecipient, formatRecipients, mergeRecipientChips, parseRecipients, type RecipientChip } from "../lib/recipients";
 import { formatSize } from "../lib/format";
 import type { Account, ContactSuggestion, Draft, DraftAttachment } from "../lib/types";
 import RichEditor, { type EditorApi } from "./RichEditor";
@@ -41,12 +42,20 @@ export default function Compose(p: Props) {
   let pending: Promise<void> | null = null;
   let cooldownTimer: ReturnType<typeof setTimeout> | undefined;
   let blurTimer: ReturnType<typeof setTimeout> | undefined;
+  let contactTimer: ReturnType<typeof setTimeout> | undefined;
   let body: EditorApi | undefined;
   let to: HTMLInputElement | undefined;
   let picker: HTMLInputElement | undefined;
   const [uploading, setUploading] = createSignal(0);
   const [dragging, setDragging] = createSignal(false);
   const [maximized, setMaximized] = createSignal(!!p.startMaximized);
+
+  const [chips, setChips] = createSignal<Record<"to" | "cc" | "bcc", RecipientChip[]>>({
+    to: parseRecipients(p.initial.to),
+    cc: parseRecipients(p.initial.cc),
+    bcc: parseRecipients(p.initial.bcc),
+  });
+  const [inputs, setInputs] = createSignal<Record<"to" | "cc" | "bcc", string>>({ to: "", cc: "", bcc: "" });
 
   const schedule = () => {
     setError(null);
@@ -63,20 +72,58 @@ export default function Compose(p: Props) {
   const [suggestions, setSuggestions] = createSignal<ContactSuggestion[]>([]);
   const [selectedIndex, setSelectedIndex] = createSignal(0);
 
-  const queryContacts = (inputVal: string) => {
-    const parts = inputVal.split(",");
-    const currentToken = parts[parts.length - 1].trim();
-    const cleanToken = currentToken.replace(/^[<"]+|[>"]+$/g, "").trim();
-    const curAcct = account();
-    const aid = curAcct != null && curAcct > 0 ? curAcct : null;
-    void api.searchContacts(cleanToken, aid).then((res) => {
-      setSuggestions(res || []);
-      setSelectedIndex(0);
+  const syncField = (field: "to" | "cc" | "bcc", list: RecipientChip[]) => {
+    setChips((prev) => ({ ...prev, [field]: list }));
+    set(field, formatRecipients(list));
+  };
+
+  const commitText = (field: "to" | "cc" | "bcc", raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    const next = mergeRecipientChips(chips()[field], trimmed);
+    syncField(field, next);
+    setInputs((prev) => ({ ...prev, [field]: "" }));
+    setSuggestions([]);
+    return true;
+  };
+
+  const commitAllInputs = () => {
+    const cur = inputs();
+    (["to", "cc", "bcc"] as const).forEach((f) => {
+      if (cur[f].trim()) commitText(f, cur[f]);
     });
   };
 
+  const removeChip = (field: "to" | "cc" | "bcc", idx: number) => {
+    const next = chips()[field].filter((_, i) => i !== idx);
+    syncField(field, next);
+  };
+
+  const queryContacts = (token: string) => {
+    clearTimeout(contactTimer);
+    const cleanToken = token.replace(/^[<"]+|[>"]+$/g, "").trim();
+    const curAcct = account();
+    const aid = curAcct != null && curAcct > 0 ? curAcct : null;
+    contactTimer = setTimeout(() => {
+      void api.searchContacts(cleanToken, aid).then((res) => {
+        setSuggestions(res || []);
+        setSelectedIndex(0);
+      });
+    }, 100);
+  };
+
   const handleRecipientInput = (field: "to" | "cc" | "bcc", val: string) => {
-    set(field, val);
+    if (/[;,\n]/.test(val)) {
+      const parts = val.split(/[;,\n]/);
+      const tail = parts.pop() ?? "";
+      const head = parts.join(", ");
+      if (head.trim()) commitText(field, head);
+      setInputs((prev) => ({ ...prev, [field]: tail }));
+      setActiveField(field);
+      queryContacts(tail);
+      return;
+    }
+    setInputs((prev) => ({ ...prev, [field]: val }));
     setActiveField(field);
     queryContacts(val);
   };
@@ -84,46 +131,57 @@ export default function Compose(p: Props) {
   const handleRecipientFocus = (field: "to" | "cc" | "bcc") => {
     clearTimeout(blurTimer);
     setActiveField(field);
-    queryContacts(d()[field]);
+    queryContacts(inputs()[field]);
   };
 
-  const handleRecipientBlur = () => {
+  const handleRecipientBlur = (field: "to" | "cc" | "bcc") => {
     clearTimeout(blurTimer);
     blurTimer = setTimeout(() => {
+      if (inputs()[field].trim()) commitText(field, inputs()[field]);
       setActiveField(null);
       setSuggestions([]);
-    }, 250);
+    }, 200);
   };
 
   const selectContact = (contact: ContactSuggestion) => {
     const f = activeField();
     if (!f) return;
-    const curVal = d()[f];
-    const parts = curVal.split(",");
-    parts.pop();
-    const formatted =
-      contact.name && contact.name !== contact.email
-        ? `"${contact.name}" <${contact.email}>`
-        : contact.email;
-    parts.push(parts.length ? ` ${formatted}` : formatted);
-    set(f, parts.join(",") + ", ");
-    setSuggestions([]);
+    const formatted = formatRecipient({ name: contact.name, email: contact.email, raw: contact.email });
+    commitText(f, formatted);
   };
 
-  const handleRecipientKeyDown = (e: KeyboardEvent) => {
-    if (suggestions().length === 0) return;
-    if (e.key === "ArrowDown") {
+  const handleRecipientKeyDown = (field: "to" | "cc" | "bcc", e: KeyboardEvent) => {
+    const list = suggestions();
+    if (e.key === "Backspace" && !inputs()[field] && chips()[field].length > 0) {
       e.preventDefault();
-      setSelectedIndex((i) => Math.min(i + 1, suggestions().length - 1));
-    } else if (e.key === "ArrowUp") {
+      removeChip(field, chips()[field].length - 1);
+      return;
+    }
+    if (list.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSelectedIndex((i) => Math.min(i + 1, list.length - 1));
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSelectedIndex((i) => Math.max(i - 1, 0));
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        const c = list[selectedIndex()];
+        if (c) selectContact(c);
+        return;
+      }
+      if (e.key === "Escape") {
+        setSuggestions([]);
+        return;
+      }
+    }
+    if ((e.key === "Enter" || e.key === "Tab") && inputs()[field].trim()) {
       e.preventDefault();
-      setSelectedIndex((i) => Math.max(i - 1, 0));
-    } else if (e.key === "Enter" || e.key === "Tab") {
-      e.preventDefault();
-      const c = suggestions()[selectedIndex()];
-      if (c) selectContact(c);
-    } else if (e.key === "Escape") {
-      setSuggestions([]);
+      commitText(field, inputs()[field]);
     }
   };
 
@@ -188,6 +246,7 @@ export default function Compose(p: Props) {
   };
 
   const send = async () => {
+    commitAllInputs();
     clearTimeout(cooldownTimer);
     if (pending) await pending;
     if (uploading() > 0) {
@@ -203,6 +262,7 @@ export default function Compose(p: Props) {
   };
 
   const close = async () => {
+    commitAllInputs();
     clearTimeout(cooldownTimer);
     const ok = await save();
     p.onClose(d(), account(), ok);
@@ -233,6 +293,7 @@ export default function Compose(p: Props) {
       window.removeEventListener("keydown", onKey, true);
       clearTimeout(cooldownTimer);
       clearTimeout(blurTimer);
+      clearTimeout(contactTimer);
     });
   });
   let root: HTMLDivElement | undefined;
@@ -278,17 +339,63 @@ export default function Compose(p: Props) {
                   <div class="truncate text-[11px] text-muted">{c.email}</div>
                 </Show>
               </div>
-              <Show when={c.frequency > 1}>
-                <span class="rounded-full bg-surface-dim border border-divider/40 px-2 py-0.5 text-[10px] text-faint shrink-0 font-mono">
-                  {c.frequency > 99 ? "99+" : c.frequency}
-                </span>
-              </Show>
             </button>
           );
         }}
       </For>
     </div>
   );
+
+  const RecipientChips = (rf: { field: "to" | "cc" | "bcc"; label: string; inputRef?: (el: HTMLInputElement) => void; placeholder?: string }) => {
+    let inputEl: HTMLInputElement | undefined;
+    return (
+      <div
+        class="flex min-h-10 flex-1 flex-wrap items-center gap-1.5 py-1.5 cursor-text"
+        onClick={() => inputEl?.focus()}
+      >
+        <For each={chips()[rf.field]}>
+          {(chip, idx) => (
+            <span
+              class={`inline-flex max-w-[240px] items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs transition-colors ${
+                chip.valid
+                  ? "border-divider bg-surface-container text-text"
+                  : "border-danger/60 bg-danger-container/50 text-on-danger-container"
+              }`}
+              title={chip.valid ? chip.email : `Check email address: ${chip.email}`}
+            >
+              <span class="truncate">{chip.name || chip.email}</span>
+              <button
+                type="button"
+                class="grid size-4 shrink-0 place-items-center rounded-full text-muted hover:bg-hover hover:text-text"
+                aria-label={`Remove ${chip.email}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  removeChip(rf.field, idx());
+                }}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            </span>
+          )}
+        </For>
+        <input
+          ref={(el) => {
+            inputEl = el;
+            rf.inputRef?.(el);
+          }}
+          class="no-ring h-7 min-w-[140px] flex-1 bg-transparent text-sm text-text outline-none placeholder:text-faint"
+          placeholder={chips()[rf.field].length === 0 ? rf.placeholder : ""}
+          value={inputs()[rf.field]}
+          onInput={(e) => handleRecipientInput(rf.field, e.currentTarget.value)}
+          onFocus={() => handleRecipientFocus(rf.field)}
+          onBlur={() => handleRecipientBlur(rf.field)}
+          onKeyDown={(e) => handleRecipientKeyDown(rf.field, e)}
+          aria-label={rf.label}
+          spellcheck={false}
+        />
+      </div>
+    );
+  };
 
   return (
     <div
@@ -417,22 +524,12 @@ export default function Compose(p: Props) {
         </Show>
       </div>
 
-      {/* To Field with Autocomplete */}
+      {/* To Field with Autocomplete & Chips */}
       <div class={`relative flex shrink-0 items-center gap-2 border-b border-divider px-4 ${activeField() === "to" ? "z-40" : "z-20"}`}>
-        <span class="w-10 text-sm text-faint">To</span>
-        <input
-          ref={to}
-          class={field}
-          value={d().to}
-          onInput={(e) => handleRecipientInput("to", e.currentTarget.value)}
-          onFocus={() => handleRecipientFocus("to")}
-          onBlur={handleRecipientBlur}
-          onKeyDown={handleRecipientKeyDown}
-          aria-label="To"
-          spellcheck={false}
-        />
+        <span class="w-10 shrink-0 text-sm text-faint">To</span>
+        <RecipientChips field="to" label="To" inputRef={(el) => (to = el)} placeholder="Recipients" />
         <Show when={!showCc()}>
-          <button class="whitespace-nowrap text-sm text-muted hover:text-text" onClick={() => setShowCc(true)}>
+          <button type="button" class="whitespace-nowrap text-sm text-muted hover:text-text" onClick={() => setShowCc(true)}>
             Cc Bcc
           </button>
         </Show>
@@ -441,36 +538,18 @@ export default function Compose(p: Props) {
         </Show>
       </div>
 
-      {/* Optional Cc / Bcc Fields with Autocomplete */}
+      {/* Optional Cc / Bcc Fields with Autocomplete & Chips */}
       <Show when={showCc()}>
         <div class={`relative flex shrink-0 items-center gap-2 border-b border-divider px-4 ${activeField() === "cc" ? "z-40" : "z-20"}`}>
-          <span class="w-10 text-sm text-faint">Cc</span>
-          <input
-            class={field}
-            value={d().cc}
-            onInput={(e) => handleRecipientInput("cc", e.currentTarget.value)}
-            onFocus={() => handleRecipientFocus("cc")}
-            onBlur={handleRecipientBlur}
-            onKeyDown={handleRecipientKeyDown}
-            aria-label="Cc"
-            spellcheck={false}
-          />
+          <span class="w-10 shrink-0 text-sm text-faint">Cc</span>
+          <RecipientChips field="cc" label="Cc" />
           <Show when={activeField() === "cc" && suggestions().length > 0}>
             {renderSuggestions()}
           </Show>
         </div>
         <div class={`relative flex shrink-0 items-center gap-2 border-b border-divider px-4 ${activeField() === "bcc" ? "z-40" : "z-20"}`}>
-          <span class="w-10 text-sm text-faint">Bcc</span>
-          <input
-            class={field}
-            value={d().bcc}
-            onInput={(e) => handleRecipientInput("bcc", e.currentTarget.value)}
-            onFocus={() => handleRecipientFocus("bcc")}
-            onBlur={handleRecipientBlur}
-            onKeyDown={handleRecipientKeyDown}
-            aria-label="Bcc"
-            spellcheck={false}
-          />
+          <span class="w-10 shrink-0 text-sm text-faint">Bcc</span>
+          <RecipientChips field="bcc" label="Bcc" />
           <Show when={activeField() === "bcc" && suggestions().length > 0}>
             {renderSuggestions()}
           </Show>

@@ -262,13 +262,24 @@ export default function AttachmentPreview(p: Props) {
     if (url) URL.revokeObjectURL(url);
   });
 
-  // Global escape key listener
+  // Global escape + image zoom key listener
   createEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
         p.onClose();
+      } else if (kind() === "image") {
+        if (e.key === "+" || e.key === "=") {
+          e.preventDefault();
+          setZoom((z) => Math.min(z + 0.25, 3));
+        } else if (e.key === "-") {
+          e.preventDefault();
+          setZoom((z) => Math.max(z - 0.25, 0.5));
+        } else if (e.key === "0") {
+          e.preventDefault();
+          setZoom(1);
+        }
       }
     };
     window.addEventListener("keydown", onKey, true);
@@ -308,6 +319,9 @@ export default function AttachmentPreview(p: Props) {
   return (
     <div
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-md p-4 animate-fade-in"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Preview ${p.attachment.filename}`}
       onClick={p.onClose}
     >
       <div
@@ -365,24 +379,26 @@ export default function AttachmentPreview(p: Props) {
                 <button
                   type="button"
                   class="grid size-7 place-items-center rounded text-muted hover:bg-hover hover:text-text text-sm font-bold"
-                  title="Zoom in"
-                  onClick={() => setZoom((z) => Math.min(z + 0.25, 3))}
+                  title="Zoom out (-)"
+                  aria-label="Zoom out"
+                  onClick={() => setZoom((z) => Math.max(z - 0.25, 0.5))}
                 >
-                  +
+                  -
                 </button>
                 <span class="px-1.5 text-[11px] text-faint font-mono">{Math.round(zoom() * 100)}%</span>
                 <button
                   type="button"
                   class="grid size-7 place-items-center rounded text-muted hover:bg-hover hover:text-text text-sm font-bold"
-                  title="Zoom out"
-                  onClick={() => setZoom((z) => Math.max(z - 0.25, 0.5))}
+                  title="Zoom in (+)"
+                  aria-label="Zoom in"
+                  onClick={() => setZoom((z) => Math.min(z + 0.25, 3))}
                 >
-                  -
+                  +
                 </button>
                 <button
                   type="button"
                   class="px-1.5 py-1 text-[11px] text-muted hover:bg-hover hover:text-text rounded transition-colors"
-                  title="Reset zoom"
+                  title="Reset zoom (0)"
                   onClick={() => setZoom(1)}
                 >
                   Reset

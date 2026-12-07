@@ -18,6 +18,7 @@ interface Props {
   categoryCounts?: CategoryCount[];
   current: string;
   category?: Category | null;
+  searching?: boolean;
   collapsed: boolean;
   onSelect(id: string): void;
   onSelectCategory?(cat: Category): void;
@@ -53,7 +54,7 @@ export default function Sidebar(p: Props) {
     onClick(): void;
     showUnreadBadge?: boolean;
   }) => {
-    const isAct = () => props.active ?? p.current === props.label.id;
+    const isAct = () => !p.searching && (props.active ?? p.current === props.label.id);
     const showCount = () => (props.showUnreadBadge ?? true) && props.label.unread > 0;
     return (
       <button
@@ -83,6 +84,8 @@ export default function Sidebar(p: Props) {
             p.collapsed ? "w-14 justify-center" : "px-4 pr-6"
           }`}
           title="Compose (c)"
+          onPointerEnter={() => void import("./Compose")}
+          onFocus={() => void import("./Compose")}
           onClick={() => p.onCompose()}
         >
           <Icon name="pencil" size={22} />

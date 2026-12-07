@@ -54,7 +54,7 @@ export default function DemoToast(p: {
           {copied() ? "Copied" : "Copy code"}
         </button>
         <button
-          class="flex flex-1 items-center justify-center gap-1.5 rounded-full bg-surface-container px-3 py-1.5 text-sm font-medium text-text hover:bg-hover"
+          class="flex flex-1 items-center justify-center gap-1.5 rounded-full border border-outline/40 bg-surface-container px-3 py-1.5 text-sm font-medium text-text hover:bg-hover"
           data-demo-open
           onClick={p.onOpen}
         >

@@ -8,10 +8,12 @@ import AttachmentPreview from "./AttachmentPreview";
 import Popover from "./ui/Popover";
 import { fullDate, labelName } from "../lib/format";
 import { theme } from "../lib/theme";
-import type { Attachment, Message, RenderedMessage, Category } from "../lib/types";
+import type { Attachment, Category, Label, Message, RenderedMessage } from "../lib/types";
 
 interface Props {
   messages: Message[];
+  /** Labels for resolving custom label IDs to display names. */
+  labels?: Label[];
   /** Account the thread belongs to (null = default account). */
   accountId: number | null;
   /** Thread clicked but nothing cached for it yet. */
@@ -305,7 +307,7 @@ export default function Reader(p: Props) {
           </div>
         </div>
 
-        <div class="px-6 pb-10 pt-4">
+        <div class="px-6 pb-14 pt-4">
           <div class="mb-4 flex flex-wrap items-center gap-2 pl-14">
             <h1 class="selectable font-display text-[22px] leading-tight text-text" dir="auto">
               {first().subject || "(no subject)"}
@@ -313,6 +315,11 @@ export default function Reader(p: Props) {
             <For each={first().labelIds.filter((l) => !SYSTEM_INTERNAL.has(l))}>
               {(l) => {
                 const isCat = l in CATEGORY_NAMES;
+                const resolved = () => {
+                  if (isCat) return CATEGORY_NAMES[l];
+                  const found = p.labels?.find((x) => x.id === l);
+                  return labelName(l, found?.name ?? l);
+                };
                 return (
                   <span
                     class={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium ${
@@ -322,7 +329,7 @@ export default function Reader(p: Props) {
                     }`}
                   >
                     <Show when={isCat}><Icon name="label" size={12} /></Show>
-                    {isCat ? CATEGORY_NAMES[l] : labelName(l, l)}
+                    {resolved()}
                   </span>
                 );
               }}
@@ -392,29 +399,33 @@ export default function Reader(p: Props) {
                   <div class="mb-3 flex items-start gap-3">
                     <Avatar name={m().fromName} email={m().fromEmail} />
                     <div class="min-w-0 flex-1">
-                      <div class="flex items-baseline gap-2">
-                        <span class="selectable truncate font-semibold text-text" dir="auto">{m().fromName || m().fromEmail}</span>
-                        <span class="selectable truncate text-xs text-muted">&lt;{m().fromEmail}&gt;</span>
-                        <span class="ml-auto shrink-0 text-xs text-muted">{fullDate(m().internalDate)}</span>
+                      <div class="flex items-center gap-2">
+                        <div class="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <span class="selectable truncate font-semibold text-text" dir="auto">{m().fromName || m().fromEmail}</span>
+                          <span class="selectable truncate text-xs text-muted">&lt;{m().fromEmail}&gt;</span>
+                        </div>
+                        <span class="shrink-0 whitespace-nowrap text-xs text-muted">{fullDate(m().internalDate)}</span>
                         <span class="no-print -my-2 flex shrink-0 items-center">
-                          <Show when={unsubLink(m().listUnsubscribe)}>
-                            {(href) => (
-                              <button
-                                class="mr-1 rounded-full border border-outline px-2.5 py-1 text-[11px] font-medium text-muted hover:bg-hover hover:text-text"
-                                title="Open this sender's unsubscribe link (in your browser, or as a pre-filled email)"
-                                onClick={() => p.onLink(href(), "Unsubscribe")}
-                              >
-                                Unsubscribe
-                              </button>
-                            )}
-                          </Show>
                           <Btn icon="reply" title="Reply (r)" onClick={() => p.onCompose(m(), "reply")} />
                           <Btn icon="forward" title="Forward (f)" onClick={() => p.onCompose(m(), "forward")} />
                         </span>
                       </div>
-                      <div class="truncate text-xs text-muted">
-                        to {m().toList || "me"}
-                        <Show when={m().ccList}>, cc {m().ccList}</Show>
+                      <div class="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted">
+                        <span class="min-w-0 flex-1 truncate">
+                          to {m().toList || "me"}
+                          <Show when={m().ccList}>, cc {m().ccList}</Show>
+                        </span>
+                        <Show when={unsubLink(m().listUnsubscribe)}>
+                          {(href) => (
+                            <button
+                              class="no-print shrink-0 rounded-full border border-outline px-2.5 py-0.5 text-[11px] font-medium text-muted hover:bg-hover hover:text-text"
+                              title="Open this sender's unsubscribe link (in your browser, or as a pre-filled email)"
+                              onClick={() => p.onLink(href(), "Unsubscribe")}
+                            >
+                              Unsubscribe
+                            </button>
+                          )}
+                        </Show>
                       </div>
                     </div>
                   </div>
@@ -537,26 +548,26 @@ export default function Reader(p: Props) {
                 fallback={
                   <div class="flex flex-wrap items-center gap-2">
                     <button
-                      class="flex h-10 flex-1 min-w-[260px] items-center gap-3 rounded-2xl border border-divider bg-surface-container/60 px-4 text-left text-sm text-muted transition-all hover:border-outline/40 hover:bg-surface-container hover:text-text hover:shadow-sm"
+                      class="flex h-10 min-w-[140px] flex-1 items-center gap-2.5 rounded-2xl border border-divider bg-surface-container/60 px-3.5 text-left text-sm text-muted transition-all hover:border-outline/40 hover:bg-surface-container hover:text-text hover:shadow-sm"
                       onClick={() => {
                         setQuickReplyOpen(true);
                         setTimeout(() => replyTextarea?.focus(), 50);
                       }}
                     >
-                      <Icon name="reply" size={16} class="text-muted" />
-                      <span>Reply to {lastMsg()?.fromName || lastMsg()?.fromEmail || "conversation"}…</span>
+                      <Icon name="reply" size={16} class="shrink-0 text-muted" />
+                      <span class="truncate">Reply to {lastMsg()?.fromName || lastMsg()?.fromEmail || "conversation"}…</span>
                     </button>
                     <button
-                      class="flex h-10 items-center gap-2 rounded-full border border-divider px-4 text-xs font-medium text-muted hover:bg-hover hover:text-text transition-colors"
+                      class="flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-divider px-3.5 text-xs font-medium text-muted hover:bg-hover hover:text-text transition-colors"
                       onClick={() => p.onCompose(lastMsg()!, "reply_all")}
-                      title="Reply to all recipients"
+                      title="Reply to all recipients (a)"
                     >
                       <Icon name="replyAll" size={16} /> Reply all
                     </button>
                     <button
-                      class="flex h-10 items-center gap-2 rounded-full border border-divider px-4 text-xs font-medium text-muted hover:bg-hover hover:text-text transition-colors"
+                      class="flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-divider px-3.5 text-xs font-medium text-muted hover:bg-hover hover:text-text transition-colors"
                       onClick={() => p.onCompose(lastMsg()!, "forward")}
-                      title="Forward conversation"
+                      title="Forward conversation (f)"
                     >
                       <Icon name="forward" size={16} /> Forward
                     </button>
