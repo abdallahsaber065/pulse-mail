@@ -369,7 +369,7 @@ pub async fn search_contacts(
 ) -> CmdResult<Vec<crate::store::ContactSuggestion>> {
     let clean = query.trim().to_string();
     let aid = account_id.filter(|&id| id > 0);
-    let store = state.store.clone();
+    let store = state.read_store.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let store = store.lock().unwrap_or_else(|e| e.into_inner());
         store

@@ -820,3 +820,36 @@ fn upsert_label_inserts_and_updates_label() {
     assert_eq!(found.unread, 1);
     assert_eq!(found.total, 5);
 }
+
+#[test]
+fn wal_read_only_and_batch_modify() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal.db");
+    let mut writer = Store::open(&path).unwrap();
+    let reader = Store::open_read_only(&path).unwrap();
+
+    let a = writer.upsert_account("a@example.com", 1).unwrap().id;
+    writer
+        .upsert_message(a, &msg("m1", "t1", 100, &["INBOX", "UNREAD"], "First"))
+        .unwrap();
+    writer
+        .upsert_message(a, &msg("m2", "t2", 200, &["INBOX", "UNREAD"], "Second"))
+        .unwrap();
+
+    // Dedicated read-only connection sees committed WAL writes immediately.
+    let inbox = reader.list_threads(Some(a), "INBOX", 50, 0).unwrap();
+    assert_eq!(inbox.len(), 2);
+    assert!(inbox.iter().all(|t| t.unread));
+
+    // Read-only connection rejects writes.
+    assert!(reader.set_setting("k", "v").is_err());
+
+    // Batch label update marks both threads read + starred in one transaction.
+    let changed = writer
+        .modify_threads_labels_batch(a, &["t1".into(), "t2".into()], &["STARRED".into()], &["UNREAD".into()])
+        .unwrap();
+    assert_eq!(changed, 2);
+
+    let after = reader.list_threads(Some(a), "INBOX", 50, 0).unwrap();
+    assert!(after.iter().all(|t| !t.unread && t.starred));
+}

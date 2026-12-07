@@ -134,8 +134,6 @@ export function createSelectionController(d: SelectionControllerDeps) {
     if (bulkBusy() || !selectionCount() || !selectionReady()) return;
     const chosen = selection();
     stopBulk = false;
-    setBulkBusy(true);
-    setBulkProgress(`Marking selected conversations as ${targetRead ? "read" : "unread"}…`);
 
     const visibleChosen = d.rows().filter((t) => checked(t));
     const toChange = visibleChosen.filter((t) => (targetRead ? t.unread : !t.unread));
@@ -143,9 +141,15 @@ export function createSelectionController(d: SelectionControllerDeps) {
     for (const t of visibleChosen) optimistic[t.threadId] = { unread: !targetRead };
     d.setOverrides((o) => ({ ...o, ...optimistic }));
 
+    const isSweep = !!(chosen.all && toChange.length === 0 && chosen.all.total > visibleChosen.length && targetRead);
+    if (isSweep) {
+      setBulkBusy(true);
+      setBulkProgress(`Marking selected conversations as read…`);
+    }
+
     let changed = 0;
     try {
-      if (chosen.all && toChange.length === 0 && chosen.all.total > visibleChosen.length && targetRead) {
+      if (isSweep && chosen.all) {
         const all = chosen.all;
         const excluded = [...chosen.exceptions].map(selectionKey);
         let offset = 0;
@@ -159,24 +163,17 @@ export function createSelectionController(d: SelectionControllerDeps) {
         const targets = toChange.length > 0 ? toChange : visibleChosen;
         const add = targetRead ? [] : ["UNREAD"];
         const remove = targetRead ? ["UNREAD"] : [];
-        await Promise.all(
-          targets.map((t) =>
-            api.modifyThread(t.threadId, add, remove, t.accountId).then(
-              () => {
-                changed++;
-                d.settled.add(t.threadId);
-              },
-              () => {},
-            ),
-          ),
-        );
+        const keys = targets.map(({ accountId, threadId }) => ({ accountId, threadId }));
+        await api.modifyThreadsBatch(keys, add, remove);
+        for (const t of targets) d.settled.add(t.threadId);
+        changed = targets.length;
       }
       clearSelection();
       snack(`${changed > 0 ? changed.toLocaleString() : "Selected conversations"} marked as ${targetRead ? "read" : "unread"}`);
     } catch (e) {
       snack((e as Error).message);
     } finally {
-      setBulkBusy(false);
+      if (isSweep) setBulkBusy(false);
       d.bumpTick();
       d.refetchLabels();
       d.refetchStatus();
@@ -184,7 +181,7 @@ export function createSelectionController(d: SelectionControllerDeps) {
   };
 
   const bulkModify = async (
-    progressLabel: string,
+    _progressLabel: string,
     doneSummary: (n: number) => string,
     makeOverride: () => SelectionOverride,
     add: string[],
@@ -194,36 +191,21 @@ export function createSelectionController(d: SelectionControllerDeps) {
     const targets = d.rows().filter((t) => checked(t));
     if (targets.length === 0) return;
     stopBulk = false;
-    setBulkBusy(true);
-    setBulkProgress(progressLabel);
     const optimistic: Record<string, SelectionOverride> = {};
     for (const t of targets) {
       optimistic[t.threadId] = makeOverride();
       if ((add.includes("TRASH") || remove.includes(d.label())) && d.selected() === t.threadId) d.setSelected(null);
     }
     d.setOverrides((o) => ({ ...o, ...optimistic }));
-    let changed = 0;
+    clearSelection();
     try {
-      for (let i = 0; i < targets.length && !stopBulk; i += 10) {
-        const batch = targets.slice(i, i + 10);
-        await Promise.all(
-          batch.map((t) =>
-            api.modifyThread(t.threadId, add, remove, t.accountId).then(
-              () => {
-                changed++;
-                d.settled.add(t.threadId);
-              },
-              () => {},
-            ),
-          ),
-        );
-      }
-      clearSelection();
-      snack(doneSummary(changed || targets.length));
+      const keys = targets.map(({ accountId, threadId }) => ({ accountId, threadId }));
+      await api.modifyThreadsBatch(keys, add, remove);
+      for (const t of targets) d.settled.add(t.threadId);
+      snack(doneSummary(targets.length));
     } catch (e) {
       snack((e as Error).message);
     } finally {
-      setBulkBusy(false);
       d.bumpTick();
       d.refetchLabels();
       d.refetchStatus();

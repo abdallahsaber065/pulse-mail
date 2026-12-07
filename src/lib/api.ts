@@ -107,6 +107,8 @@ export const api = {
   loadThread: (threadId: string, accountId: Acct = null) => call<Message[]>("load_thread", { threadId, accountId }),
   modifyThread: (threadId: string, add: string[], remove: string[], accountId: Acct = null) =>
     call<void>("modify_thread", { threadId, add, remove, accountId }),
+  modifyThreadsBatch: (items: ThreadKey[], add: string[], remove: string[]) =>
+    call<void>("modify_threads_batch", { items, add, remove }),
   createSelection: (source: SelectionSource) => call<SelectionInfo>("create_selection", { source }),
   selectionMembers: (selectionId: number, threads: ThreadKey[]) => call<ThreadKey[]>("selection_members", { selectionId, threads }),
   markSelectionRead: (selectionId: number, offset: number, excluded: ThreadKey[]) =>
@@ -146,6 +148,8 @@ type Unlisten = () => void;
 export async function onEvent<T>(
   name:
     | "mail-updated"
+    | "counts-updated"
+    | "action-failed"
     | "sync-status"
     | "sync-activity"
     | "open-thread"

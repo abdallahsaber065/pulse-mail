@@ -12,7 +12,7 @@ interface Props {
   inInbox: boolean;
   actions: RowActions;
   onClose(): void;
-  onCopyCode?(code: string): void;
+  onCopyCode?(code: string, thread: ThreadRow): void;
 }
 
 export default function ThreadContextMenu(p: Props) {
@@ -235,21 +235,21 @@ export default function ThreadContextMenu(p: Props) {
           icon="copy"
           label={`Copy Code: ${p.thread.otpCode}`}
           shortcut="Shift+C"
-          onClick={() => {
-            if (p.onCopyCode) p.onCopyCode(p.thread.otpCode!);
-            else copyText(p.thread.otpCode!, "Verification code copied");
+          onClick={(t) => {
+            if (p.onCopyCode && t.otpCode) p.onCopyCode(t.otpCode, t);
+            else if (t.otpCode) copyText(t.otpCode, "Verification code copied");
           }}
         />
       </Show>
       <MenuItem
         icon="copy"
         label="Copy subject"
-        onClick={() => copyText(p.thread.subject || "(no subject)", "Subject copied to clipboard")}
+        onClick={(t) => copyText(t.subject || "(no subject)", "Subject copied to clipboard")}
       />
       <MenuItem
         icon="copy"
         label="Copy thread ID"
-        onClick={() => copyText(p.thread.threadId, "Thread ID copied to clipboard")}
+        onClick={(t) => copyText(t.threadId, "Thread ID copied to clipboard")}
       />
     </div>
   );

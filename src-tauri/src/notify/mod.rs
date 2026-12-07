@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use tauri::AppHandle;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use tauri::Manager;
 
 #[derive(Debug, Clone)]
@@ -150,6 +150,57 @@ pub fn init(app: &AppHandle) {
 #[cfg(not(windows))]
 pub fn init(_app: &AppHandle) {}
 
+/// Handle clicking "Copy code" on a native notification: copy the secret to
+/// the clipboard right away, then asynchronously record positive sender
+/// feedback and mark the verification thread as read if `otp_mark_read` is on.
+#[cfg(any(windows, target_os = "linux"))]
+fn on_toast_copy_code(app: &AppHandle, account_id: i64, thread_id: &str, message_id: &str, code: &str) {
+    crate::copy_secret(app, code);
+    let app = app.clone();
+    let thread_id = thread_id.to_string();
+    let message_id = message_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        let Some(state) = app.try_state::<crate::AppState>() else {
+            return;
+        };
+        let read_store = state.read_store.clone();
+        let mid = message_id.clone();
+        let (mark_read, sender) = match tauri::async_runtime::spawn_blocking(move || {
+            let store = read_store.lock().unwrap_or_else(|e| e.into_inner());
+            let mark = crate::prefs::get(&store, "otp_mark_read") == "1";
+            let from = store
+                .message_body(account_id, &mid)
+                .ok()
+                .flatten()
+                .map(|(f, _, _, _)| f)
+                .unwrap_or_default();
+            (mark, from)
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        if !sender.is_empty() {
+            let write_store = state.store.clone();
+            let mid = message_id.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let store = write_store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = store.otp_feedback(account_id, &sender, true, Some(&mid));
+            })
+            .await;
+        }
+        if mark_read {
+            let engine = state.syncs.lock().await.get(&account_id).map(|c| c.engine());
+            if let Some(engine) = engine
+                && let Err(e) = engine.modify_thread(&thread_id, &[], &["UNREAD".to_string()]).await
+            {
+                tracing::debug!(error = %e, "toast mark-as-read failed");
+            }
+        }
+    });
+}
+
 #[cfg(windows)]
 pub fn show_new_mail(app: &AppHandle, t: NewMailToast) {
     use tauri_winrt_notification::{Duration, IconCrop, Sound, Toast};
@@ -199,7 +250,9 @@ pub fn show_new_mail(app: &AppHandle, t: NewMailToast) {
         let result = toast
             .on_activated(move |action| {
                 match (action.as_deref(), &otp) {
-                    (Some("copy"), Some(code)) => crate::copy_secret(&app, code),
+                    (Some("copy"), Some(code)) => {
+                        on_toast_copy_code(&app, account_id, &thread_id, &message_id, code);
+                    }
                     _ => crate::window::open_thread(&app, account_id, &thread_id, Some(&message_id)),
                 }
                 let _ = tx.send(());
@@ -276,7 +329,7 @@ pub fn show_new_mail(app: &AppHandle, t: NewMailToast) {
                 handle.wait_for_action(|action| match action {
                     "copy" => {
                         if let Some(code) = &otp {
-                            crate::copy_secret(&app, code);
+                            on_toast_copy_code(&app, account_id, &thread_id, &message_id, code);
                         }
                     }
                     "open" => {

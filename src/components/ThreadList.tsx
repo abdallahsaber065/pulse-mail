@@ -38,10 +38,14 @@ interface Props {
   /** Account colors keyed by accountId (shown as a left accent stripe in unified inbox). */
   accountColors?: Record<number, string>;
   onOpen(t: ThreadRow, index: number): void;
-  onCopyCode(code: string): void;
+  onCopyCode(code: string, thread: ThreadRow): void;
+  /** Quietly prefetch a thread on hover/cursor focus so opening is instantaneous. */
+  onPrefetch?(t: ThreadRow): void;
   /** The user scrolled near the bottom: load the next page if there is one. */
   onEndReached?(): void;
 }
+
+const SCROLL_CACHE_MAX = 12;
 
 function Skeleton(p: { height: number; compact: boolean }) {
   const widths = [62, 48, 75, 55, 68, 42, 80, 58, 70, 50, 64, 46];
@@ -76,9 +80,19 @@ function Skeleton(p: { height: number; compact: boolean }) {
 
 export default function ThreadList(p: Props) {
   let scrollEl!: HTMLDivElement;
+  const scrollPositions = new Map<string, number>();
+  let hoverTimer: ReturnType<typeof setTimeout> | undefined;
   const [copied, setCopied] = createSignal<string | null>(null);
   const [narrowPane, setNarrowPane] = createSignal(false);
   const [contextMenu, setContextMenu] = createSignal<{ x: number; y: number; thread: ThreadRow } | null>(null);
+
+  const schedulePrefetch = (t: ThreadRow) => {
+    if (!p.onPrefetch) return;
+    clearTimeout(hoverTimer);
+    hoverTimer = setTimeout(() => p.onPrefetch?.(t), 90);
+  };
+  const cancelPrefetch = () => clearTimeout(hoverTimer);
+  onCleanup(() => clearTimeout(hoverTimer));
 
   onMount(() => {
     const checkWidth = () => {
@@ -118,8 +132,32 @@ export default function ThreadList(p: Props) {
   createEffect(on(() => p.cursor, (cursor) => {
     if (cursor >= 0 && cursor < p.threads.length) virtualizer.scrollToIndex(cursor, { align: "auto" });
   }, { defer: true }));
-  // Changing filters starts at the top; adding a page keeps the scroll position.
-  createEffect(on(() => p.viewKey, () => { scrollEl.scrollTop = 0; }));
+  // Remember per-folder scroll position when switching views; search always starts at top.
+  createEffect(
+    on(
+      () => p.viewKey,
+      (nextKey, prevKey) => {
+        if (!scrollEl) return;
+        if (prevKey) {
+          if (scrollPositions.has(prevKey)) scrollPositions.delete(prevKey);
+          else if (scrollPositions.size >= SCROLL_CACHE_MAX) {
+            const oldest = scrollPositions.keys().next().value;
+            if (oldest !== undefined) scrollPositions.delete(oldest);
+          }
+          scrollPositions.set(prevKey, scrollEl.scrollTop);
+        }
+        // viewKey is JSON `[accountView, label, category, searchQ]` — reset on active search.
+        let isSearch = false;
+        try {
+          const parsed = JSON.parse(nextKey);
+          isSearch = Array.isArray(parsed) && Boolean(parsed[3]);
+        } catch {
+          isSearch = false;
+        }
+        scrollEl.scrollTop = isSearch ? 0 : (scrollPositions.get(nextKey) ?? 0);
+      },
+    ),
+  );
 
   // Ask for more rows when the last rendered row is close to the end;
   // the caller decides whether anything is left to load.
@@ -154,7 +192,7 @@ export default function ThreadList(p: Props) {
       title="Copy verification code (Shift+C)"
       onClick={(e) => {
         e.stopPropagation();
-        p.onCopyCode(o.t.otpCode!);
+        p.onCopyCode(o.t.otpCode!, o.t);
         const id = o.t.threadId;
         setCopied(id);
         window.setTimeout(() => copied() === id && setCopied(null), 1500);
@@ -227,13 +265,15 @@ export default function ThreadList(p: Props) {
                 <Show when={t()}>
                   <div
                     role="listitem"
-                    class={`row group absolute left-0 right-0 flex cursor-pointer items-center gap-2 overflow-hidden border-b border-divider pl-2 pr-3 text-sm transition-colors ${
+                    class={`row group absolute left-0 right-0 flex cursor-pointer items-center gap-2 overflow-hidden border-b border-divider pl-2 pr-3 text-sm transition-colors [contain:layout_style] ${
                       selected() || p.isChecked(t()) ? "bg-selected" : t().unread ? "bg-surface" : "bg-surface-dim"
                     } hover:z-10 hover:shadow-[inset_1px_0_0_var(--outline),inset_-1px_0_0_var(--outline),0_1px_2px_rgba(0,0,0,.18)] ${
                       focused() ? "shadow-[inset_3px_0_0_var(--primary)]" : ""
                     }`}
                     style={{ top: `${item.start}px`, height: `${rowHeight()}px` }}
                     onClick={() => p.onOpen(t(), item.index)}
+                    onPointerEnter={() => schedulePrefetch(t())}
+                    onPointerLeave={cancelPrefetch}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       setContextMenu({ x: e.clientX, y: e.clientY, thread: t() });

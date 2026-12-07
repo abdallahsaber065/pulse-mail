@@ -353,6 +353,7 @@ const status: AppStatus = {
     images: "ask",
     email_dark: "smart",
     otp_autocopy: "0",
+    otp_mark_read: "1",
     clipboard_clear_secs: "60",
     otp_lockscreen: "hide",
     undo_send_secs: "5",
@@ -528,11 +529,19 @@ export async function handle(cmd: string, args?: Record<string, unknown>): Promi
     }
     case "get_activity":
       return activity;
-    case "modify_thread": {
-      const t = threads.find((x) => x.threadId === args?.threadId);
+    case "modify_thread":
+    case "modify_threads_batch": {
       const add = (args?.add as string[]) ?? [];
       const remove = (args?.remove as string[]) ?? [];
-      if (t) {
+      const ids: string[] =
+        cmd === "modify_threads_batch"
+          ? ((args?.items as ThreadKey[]) ?? []).map((k) => k.threadId)
+          : args?.threadId
+            ? [String(args.threadId)]
+            : [];
+      for (const tid of ids) {
+        const t = threads.find((x) => x.threadId === tid);
+        if (!t) continue;
         if (add.includes("STARRED")) t.starred = true;
         if (remove.includes("STARRED")) t.starred = false;
         if (add.includes("UNREAD")) t.unread = true;
@@ -543,6 +552,9 @@ export async function handle(cmd: string, args?: Record<string, unknown>): Promi
         for (const l of remove) cur.delete(l);
         for (const l of add) cur.add(l);
         extraLabels[t.threadId] = [...cur];
+      }
+      for (const a of status.accounts) {
+        a.unread = threads.filter((t) => t.unread && t.accountId === a.id && labelsOf(t).includes("INBOX")).length;
       }
       return;
     }

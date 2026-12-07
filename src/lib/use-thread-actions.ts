@@ -2,7 +2,7 @@ import { createSignal, type Setter } from "solid-js";
 import { CATEGORY_TABS } from "../components/InboxTabs";
 import { snack } from "../components/Snackbar";
 import type { RowActions } from "../components/ThreadList";
-import { api } from "./api";
+import { api, isDemo } from "./api";
 import type { SelectionOverride } from "./use-selection";
 import type { Category, Label, Message, ThreadRow } from "./types";
 
@@ -14,6 +14,8 @@ export type ThreadActionRef = Pick<ThreadRow, "threadId" | "unread" | "starred" 
 export interface ThreadActionsDeps {
   selected(): string | null;
   setSelected(id: string | null): void;
+  /** Called when the currently open thread is removed from the active view (e.g. Archive/Trash/Spam). */
+  advanceAfterRemove?(threadId: string): void;
   accountView(): number | null;
   label(): string;
   labels(): Label[];
@@ -32,6 +34,11 @@ export function createThreadActions(d: ThreadActionsDeps) {
   const [labelModal, setLabelModal] = createSignal<{ thread: ThreadActionRef; baseLabels: string[] } | null>(null);
 
   const activeUserLabelName = () => d.labels().find((l) => l.id === d.label())?.name ?? "label";
+  const releaseOpen = (threadId: string) => {
+    if (d.selected() !== threadId) return;
+    if (d.advanceAfterRemove) d.advanceAfterRemove(threadId);
+    else d.setSelected(null);
+  };
 
   const modify = async (t: ThreadActionRef, change: SelectionOverride, add: string[], remove: string[]) => {
     const threadId = t.threadId;
@@ -40,6 +47,7 @@ export function createThreadActions(d: ThreadActionsDeps) {
     try {
       await api.modifyThread(threadId, add, remove, t.accountId);
       d.settled.add(threadId);
+      if (isDemo) void d.refetchLabels();
       return true;
     } catch (e) {
       d.setOverrides((o) => {
@@ -54,7 +62,7 @@ export function createThreadActions(d: ThreadActionsDeps) {
   };
 
   const archive = (t: ThreadActionRef) => {
-    if (d.selected() === t.threadId) d.setSelected(null);
+    releaseOpen(t.threadId);
     if (d.inUserLabel()) {
       const target = d.label();
       const name = activeUserLabelName();
@@ -75,7 +83,7 @@ export function createThreadActions(d: ThreadActionsDeps) {
   };
 
   const restoreToInbox = (t: ThreadActionRef) => {
-    if (d.selected() === t.threadId) d.setSelected(null);
+    releaseOpen(t.threadId);
     void modify(t, { removedFromLabel: "TRASH", removed: true }, ["INBOX"], ["TRASH"]).then((ok) => {
       if (ok)
         snack("Conversation moved to Inbox", {
@@ -85,7 +93,7 @@ export function createThreadActions(d: ThreadActionsDeps) {
   };
 
   const notSpam = (t: ThreadActionRef) => {
-    if (d.selected() === t.threadId) d.setSelected(null);
+    releaseOpen(t.threadId);
     void modify(t, { removedFromLabel: "SPAM", removed: true }, ["INBOX"], ["SPAM"]).then((ok) => {
       if (ok)
         snack("Marked as not spam", {
@@ -95,7 +103,7 @@ export function createThreadActions(d: ThreadActionsDeps) {
   };
 
   const trash = (t: ThreadActionRef) => {
-    if (d.selected() === t.threadId) d.setSelected(null);
+    releaseOpen(t.threadId);
     void modify(t, { removedFromLabel: "INBOX", removed: true }, ["TRASH"], ["INBOX"]).then((ok) => {
       if (ok)
         snack("Conversation moved to trash", {
@@ -105,7 +113,7 @@ export function createThreadActions(d: ThreadActionsDeps) {
   };
 
   const markSpam = (t: ThreadActionRef) => {
-    if (d.selected() === t.threadId) d.setSelected(null);
+    releaseOpen(t.threadId);
     void modify(t, { removedFromLabel: "INBOX", removed: true }, ["SPAM"], ["INBOX"]).then((ok) => {
       if (ok)
         snack("Marked as spam", {

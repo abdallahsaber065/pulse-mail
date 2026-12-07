@@ -674,6 +674,13 @@ export default function SettingsPanel(p: Props & { onCacheUpdated?(): void }) {
 
           <Show when={show("notifications")}>
             <Section title="Verification codes">
+              <Row title="Mark as read when copying a code" desc="Automatically mark verification emails as read when you copy their code or open their sign-in link.">
+                <Toggle
+                  label="Mark as read when copying a code"
+                  checked={p.prefs.otp_mark_read !== "0"}
+                  onChange={(v) => p.onPref("otp_mark_read", v ? "1" : "0")}
+                />
+              </Row>
               <Row title="Copy new codes automatically" desc="When a code arrives, put it on the clipboard right away.">
                 <Toggle label="Copy new codes automatically" checked={p.prefs.otp_autocopy === "1"} onChange={(v) => p.onPref("otp_autocopy", v ? "1" : "0")} />
               </Row>

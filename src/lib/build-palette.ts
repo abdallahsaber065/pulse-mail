@@ -35,7 +35,7 @@ export interface PaletteDeps {
   openLabelPicker(t: PaletteThreadRef): void;
   toggleStar(t: PaletteThreadRef): void;
   setRead(t: PaletteThreadRef, read: boolean): void;
-  copyCode(code: string): void;
+  copyCode(code: string, target?: PaletteThreadRef): void;
   setSelected(id: string | null): void;
   setCategory(c: Category | null): void;
   setAccountView(id: number | null): void;
@@ -80,7 +80,7 @@ export function buildPaletteCommands(d: PaletteDeps): Command[] {
       run: () => d.setRead(t, t.unread),
     });
     const code = [...d.messages()].reverse().find((m) => m.otpCode)?.otpCode;
-    if (code) add({ group: "Conversation", title: "Copy verification code", icon: "copy", keys: "Shift+C", words: "otp", run: () => d.copyCode(code) });
+    if (code) add({ group: "Conversation", title: "Copy verification code", icon: "copy", keys: "Shift+C", words: "otp", run: () => d.copyCode(code, t) });
     if (d.selected()) add({ group: "Conversation", title: "Back to list", icon: "back", keys: "u", run: () => d.setSelected(null) });
     if (d.tabsOn())
       for (const c of CATEGORY_TABS)

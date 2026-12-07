@@ -39,6 +39,12 @@ pub const PREFS: &[Pref] = &[
         default: "0",
         allowed: &["0", "1"],
     },
+    // Mark verification mail as read automatically when copying its code or opening its sign-in link.
+    Pref {
+        key: "otp_mark_read",
+        default: "1",
+        allowed: &["0", "1"],
+    },
     // Clear a code we copied after this many seconds (if still on the clipboard).
     Pref {
         key: "clipboard_clear_secs",

@@ -208,6 +208,56 @@ impl Store {
         Ok(rows.len())
     }
 
+    /// Add/remove labels across many threads in a single SQLite transaction.
+    pub fn modify_threads_labels_batch(
+        &mut self,
+        account_id: i64,
+        thread_ids: &[String],
+        add: &[String],
+        remove: &[String],
+    ) -> Result<usize> {
+        if thread_ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut changed = 0usize;
+        for thread_id in thread_ids {
+            let rows: Vec<(String, Option<String>)> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT m.id, (SELECT group_concat(label_id, ' ') FROM message_labels ml
+                                    WHERE ml.account_id = m.account_id AND ml.message_id = m.id)
+                     FROM messages m WHERE m.account_id = ?1 AND m.thread_id = ?2",
+                )?;
+                stmt.query_map(params![account_id, thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_>>()?
+            };
+            for (id, labels) in &rows {
+                let mut set: Vec<String> = labels
+                    .as_deref()
+                    .unwrap_or_default()
+                    .split(' ')
+                    .filter(|l| !l.is_empty() && !remove.iter().any(|r| r == l))
+                    .map(str::to_owned)
+                    .collect();
+                for a in add {
+                    if !set.contains(a) {
+                        set.push(a.clone());
+                    }
+                }
+                let unread = set.iter().any(|l| l == "UNREAD");
+                let starred = set.iter().any(|l| l == "STARRED");
+                tx.execute(
+                    "UPDATE messages SET is_unread = ?3, is_starred = ?4 WHERE account_id = ?1 AND id = ?2",
+                    params![account_id, id, unread, starred],
+                )?;
+                write_labels(&tx, account_id, id, &set)?;
+                changed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Apply a label change from history sync without refetching the body.
     pub fn set_message_labels(&mut self, account_id: i64, message_id: &str, label_ids: &[String]) -> Result<bool> {
         let tx = self.conn.transaction()?;

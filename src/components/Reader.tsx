@@ -21,7 +21,9 @@ interface Props {
   error: string | null;
   onRetry(): void;
   onBack(): void;
-  onCopyCode(code: string): void;
+  onCopyCode(code: string, message?: Message): void;
+  /** Opening a sign-in / verification link card (also marks read when otp_mark_read is enabled). */
+  onOpenSignInLink?(href: string, message: Message): void;
   /** "Not a code" was pressed (the code is cleared; reload the thread). */
   onOtpChanged?(): void;
   onArchive?(): void;
@@ -160,7 +162,7 @@ export default function Reader(p: Props) {
       .catch((e) => console.warn(e));
   };
   const copy = (code: string) => {
-    p.onCopyCode(code);
+    p.onCopyCode(code, otpMsg());
     feedback(true);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1600);
@@ -193,11 +195,11 @@ export default function Reader(p: Props) {
 
   const [togglingDark, setTogglingDark] = createSignal(false);
   let readerScroll: HTMLDivElement | undefined;
-  // A new thread starts at the top; label/state refreshes of the same thread
-  // (same message ids) keep the reading position.
+  // A new thread starts at the top; label/state refreshes or new replies in
+  // the same thread keep the reading position.
   createEffect(
     on(
-      () => p.messages.map((m) => m.id).join(","),
+      () => p.messages[0]?.threadId,
       () => {
         if (readerScroll) readerScroll.scrollTop = 0;
       },
@@ -421,7 +423,11 @@ export default function Reader(p: Props) {
                 </div>
                 <button
                   class="no-print flex items-center gap-2 rounded-full bg-otp px-4 py-2 text-sm font-medium text-surface hover:brightness-110"
-                  onClick={() => p.onLink(m().otpLink!, "Sign-in link")}
+                  onClick={() => {
+                    feedback(true);
+                    if (p.onOpenSignInLink) p.onOpenSignInLink(m().otpLink!, m());
+                    else p.onLink(m().otpLink!, "Sign-in link");
+                  }}
                 >
                   <Icon name="openExternal" size={18} /> Open
                 </button>

@@ -52,4 +52,30 @@ describe("demo mailbox", () => {
     const jules = (await handle("get_thread", { threadId: "t3" })) as { id: string }[];
     expect(jules.length).toBe(3);
   });
+
+  it("supports modify_threads_batch and defaults otp_mark_read to enabled", async () => {
+    const before = (await handle("get_status")) as { prefs: { otp_mark_read: string } };
+    expect(before.prefs.otp_mark_read).toBe("1");
+
+    await handle("set_pref", { key: "otp_mark_read", value: "0" });
+    const disabled = (await handle("get_status")) as { prefs: { otp_mark_read: string } };
+    expect(disabled.prefs.otp_mark_read).toBe("0");
+    await handle("set_pref", { key: "otp_mark_read", value: "1" });
+
+    await handle("modify_threads_batch", {
+      items: [
+        { accountId: 1, threadId: "t1" },
+        { accountId: 1, threadId: "t2" },
+      ],
+      add: ["STARRED"],
+      remove: ["UNREAD"],
+    });
+    const inbox = (await handle("list_threads", { labelId: "INBOX" })) as ThreadRow[];
+    const t1 = inbox.find((t) => t.threadId === "t1");
+    const t2 = inbox.find((t) => t.threadId === "t2");
+    expect(t1?.starred).toBe(true);
+    expect(t1?.unread).toBe(false);
+    expect(t2?.starred).toBe(true);
+    expect(t2?.unread).toBe(false);
+  });
 });

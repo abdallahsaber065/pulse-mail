@@ -141,6 +141,8 @@ export interface Prefs {
   images: "ask" | "always";
   email_dark: "smart" | "original";
   otp_autocopy: "0" | "1";
+  /** Mark a verification email as read when copying its code or opening its sign-in link. */
+  otp_mark_read: "0" | "1";
   clipboard_clear_secs: "0" | "30" | "60" | "120";
   otp_lockscreen: "hide" | "show";
   undo_send_secs: "0" | "5" | "10" | "20" | "30";
@@ -154,6 +156,13 @@ export interface Prefs {
   update_check: "0" | "1";
   /** New versions download in the background; installing still asks. */
   update_auto_download: "0" | "1";
+}
+
+/** Emitted when a queued background label change fails on Gmail and is rolled back locally. */
+export interface ActionFailure {
+  accountId: number;
+  threadIds: string[];
+  message: string;
 }
 
 /** An update announced by the updater (GitHub Releases manifest). */

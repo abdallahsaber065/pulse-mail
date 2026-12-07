@@ -130,8 +130,10 @@ fn schedule_idle_trim(app: &AppHandle) {
         if let Some(state) = app.try_state::<AppState>() {
             state.render_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
             let store = state.store.clone();
+            let read_store = state.read_store.clone();
             let _ = tauri::async_runtime::spawn_blocking(move || {
                 let _ = store.lock().unwrap_or_else(|e| e.into_inner()).shrink_memory();
+                let _ = read_store.lock().unwrap_or_else(|e| e.into_inner()).shrink_memory();
             })
             .await;
         }

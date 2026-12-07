@@ -29,6 +29,9 @@ use tauri::{AppHandle, Manager, RunEvent};
 
 pub struct AppState {
     pub store: Arc<Mutex<store::Store>>,
+    /// Dedicated WAL read-only SQLite connection so UI reads never stall behind
+    /// sync writes, FTS merges, or VACUUM.
+    pub read_store: Arc<Mutex<store::Store>>,
     pub http: reqwest::Client,
     pub config_dir: PathBuf,
     /// One token manager per signed-in mailbox (the credential store key; the
@@ -93,7 +96,7 @@ pub(crate) fn copy_secret(app: &AppHandle, text: &str) {
         .try_state::<AppState>()
         .map(|s| {
             prefs::get_num(
-                &s.store.lock().unwrap_or_else(|e| e.into_inner()),
+                &s.read_store.lock().unwrap_or_else(|e| e.into_inner()),
                 "clipboard_clear_secs",
             )
         })
@@ -261,11 +264,14 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
             notify::init(&handle);
 
-            let store = store::Store::open(&data_dir.join("pulse-mail.db"))?;
+            let db_path = data_dir.join("pulse-mail.db");
+            let store = store::Store::open(&db_path)?;
+            let read_store = store::Store::open_read_only(&db_path)?;
             let destroy_on_close = store.get_setting("destroy_on_close")?.as_deref() == Some("1");
 
             app.manage(AppState {
                 store: Arc::new(Mutex::new(store)),
+                read_store: Arc::new(Mutex::new(read_store)),
                 http: http_client(),
                 config_dir,
                 tokens: tokio::sync::Mutex::new(BTreeMap::new()),
@@ -297,7 +303,7 @@ pub fn run() {
                     let Some(state) = handle2.try_state::<AppState>() else {
                         return;
                     };
-                    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+                    let store = state.read_store.lock().unwrap_or_else(|e| e.into_inner());
                     (
                         prefs::get(&store, "update_check") == "1",
                         prefs::get(&store, "update_auto_download") == "1",
@@ -339,6 +345,7 @@ pub fn run() {
             commands::set_autostart,
             commands::load_thread,
             commands::modify_thread,
+            commands::modify_threads_batch,
             commands::create_label,
             commands::compact_cache,
             commands::evict_cache,

@@ -97,24 +97,29 @@ pub async fn render_message(
 ) -> CmdResult<RenderedMessage> {
     validate::gmail_id(&message_id)?;
     let account = self::account_id(&state, account_id)?;
-    let (from, html, text, body_loaded, inline, always, original, allowed) = {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((from, html, text, body_loaded)) = store.message_body(account, &message_id)? else {
-            return Err(CmdError::new("That message isn't available."));
-        };
-        let inline = store.inline_images(account, &message_id)?;
-        let allowed = !from.is_empty() && store.images_allowed_from(account, &from)?;
-        (
-            from,
-            html,
-            text,
-            body_loaded,
-            inline,
-            prefs::get(&store, "images") == "always",
-            prefs::get(&store, "email_dark") == "original",
-            allowed,
-        )
-    };
+    let read_store = state.read_store.clone();
+    let mid = message_id.clone();
+    let (from, html, text, body_loaded, inline, always, original, allowed) =
+        tauri::async_runtime::spawn_blocking(move || -> CmdResult<_> {
+            let store = read_store.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((from, html, text, body_loaded)) = store.message_body(account, &mid)? else {
+                return Err(CmdError::new("That message isn't available."));
+            };
+            let inline = store.inline_images(account, &mid)?;
+            let allowed = !from.is_empty() && store.images_allowed_from(account, &from)?;
+            Ok((
+                from,
+                html,
+                text,
+                body_loaded,
+                inline,
+                prefs::get(&store, "images") == "always",
+                prefs::get(&store, "email_dark") == "original",
+                allowed,
+            ))
+        })
+        .await
+        .map_err(|_| CmdError::new("Couldn't display this message."))??;
     let include_remote = show_images || allowed || always;
     let cache_key = RenderKey {
         account_id: account,
@@ -172,7 +177,7 @@ pub async fn render_message(
 
 /// Add/remove a sender from the "always show images" list.
 #[tauri::command]
-pub fn set_image_sender(
+pub async fn set_image_sender(
     state: State<'_, AppState>,
     email: String,
     allowed: bool,
@@ -180,11 +185,15 @@ pub fn set_image_sender(
 ) -> CmdResult<()> {
     validate::email(&email)?;
     let account = self::account_id(&state, account_id)?;
-    state
-        .store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .set_images_allowed(account, &email, allowed)?;
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_images_allowed(account, &email, allowed)
+    })
+    .await
+    .map_err(|_| CmdError::new("Couldn't save that setting."))??;
     state
         .render_cache
         .lock()
@@ -195,16 +204,21 @@ pub fn set_image_sender(
 
 /// Change a backend pref (see prefs.rs for keys and allowed values).
 #[tauri::command]
-pub fn set_pref(state: State<'_, AppState>, key: String, value: String) -> CmdResult<()> {
+pub async fn set_pref(state: State<'_, AppState>, key: String, value: String) -> CmdResult<()> {
     if !prefs::valid(&key, &value) {
         return Err(CmdError::new("Unknown setting."));
     }
-    state
-        .store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .set_setting(&key, &value)?;
-    if matches!(key.as_str(), "images" | "email_dark") {
+    let invalidate = matches!(key.as_str(), "images" | "email_dark");
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_setting(&key, &value)
+    })
+    .await
+    .map_err(|_| CmdError::new("Couldn't save that setting."))??;
+    if invalidate {
         state.render_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     Ok(())

@@ -29,6 +29,7 @@
     "allow-set-autostart",
     "allow-load-thread",
     "allow-modify-thread",
+    "allow-modify-threads-batch",
     "allow-create-label",
     "allow-compact-cache",
     "allow-evict-cache",

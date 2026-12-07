@@ -28,9 +28,11 @@ import { checkLink } from "./lib/links";
 import { accountColor, combineSync, windowLabel } from "./lib/accounts";
 import { installShortcuts } from "./lib/shortcuts";
 import { effectivePane, prefs as uiPrefs } from "./lib/prefs";
+import { theme } from "./lib/theme";
 import { mergeResults, needsServer, searchReady, serverSearchable } from "./lib/search";
 import type {
   Account,
+  ActionFailure,
   Activity,
   Attachment,
   Category,
@@ -148,7 +150,7 @@ export default function App() {
     const list = status()?.accounts ?? [];
     return list.some((a) => (v == null || a.id === v) && a.categoryTabs !== false);
   });
-  const [categoryCounts] = createResource(
+  const [categoryCounts, { refetch: refetchCategoryCounts }] = createResource(
     () => (signedIn() && tabsOn() ? `${tick()}|${accountView() ?? ""}` : false),
     () => api.categoryCounts(accountView()),
     { initialValue: [] },
@@ -174,7 +176,7 @@ export default function App() {
     if (viewCache.size > 8) viewCache.delete(viewCache.keys().next().value!);
   };
   const viewKeyNow = () => `${label()}|${searchQ()}|${accountView() ?? ""}|${tabsOn() && category() ? category()! : ""}`;
-  const [threads] = createResource(
+  const [threads, { refetch: refetchThreads }] = createResource(
     () =>
       signedIn()
         ? `${label()}|${searchQ()}|${tick()}|${limit()}|${accountView() ?? ""}|${tabsOn() && category() ? category()! : ""}`
@@ -584,13 +586,49 @@ export default function App() {
     }
   };
 
-  const copyCode = async (code: string) => {
-    try {
-      await api.copyText(code, true);
-      snack(`Code ${code} copied to clipboard`);
-    } catch {
-      snack("Couldn't copy the code");
+  /** Quietly warm local thread cache + Rust RenderCache on hover/cursor focus. */
+  const prefetched = new Set<string>();
+  const prefetchThread = (t: ThreadRow | undefined) => {
+    if (!t || !signedIn()) return;
+    const key = `${t.accountId}:${t.threadId}`;
+    if (prefetched.has(key) && threadCache.has(t.threadId)) return;
+    prefetched.add(key);
+    if (prefetched.size > 32) prefetched.delete(prefetched.values().next().value!);
+    void api
+      .thread(t.threadId, t.accountId)
+      .then((list) => {
+        if (!list.length) return;
+        if (!threadCache.has(t.threadId)) rememberThread(t.threadId, list);
+        const latest = list[list.length - 1];
+        if (latest?.bodyLoaded) {
+          void api.renderMessage(latest.id, theme.isDark(), false, t.accountId).catch(() => {});
+        }
+      })
+      .catch(() => {
+        prefetched.delete(key);
+      });
+  };
+
+  /** Split-pane triage auto-advance: move smoothly to the next/previous row on Archive/Trash/Spam/Restore. */
+  const advanceAfterRemove = (threadId: string) => {
+    if (layout() === "full") {
+      setSelected(null);
+      return;
     }
+    const list = rows();
+    const idx = list.findIndex((r) => r.threadId === threadId);
+    const next = idx >= 0 ? (list[idx + 1] ?? list[idx - 1] ?? null) : null;
+    if (!next) {
+      setSelected(null);
+      return;
+    }
+    const nextIdx = idx >= 0 && list[idx + 1] ? idx : Math.max(0, idx - 1);
+    setCursor(nextIdx);
+    batch(() => {
+      setSelectedAccount(next.accountId);
+      setSelected(next.threadId);
+    });
+    if (next.unread) setRead(next, true, true);
   };
 
   // ---- Thread actions (optimistic, with rollback) ----
@@ -614,6 +652,7 @@ export default function App() {
   } = createThreadActions({
     selected,
     setSelected,
+    advanceAfterRemove,
     accountView,
     label,
     labels,
@@ -627,6 +666,56 @@ export default function App() {
     settled,
     refetchLabels: () => void refetchLabels(),
   });
+
+  /** Copy a verification code and, when `otp_mark_read` is enabled, mark the
+   * unread verification thread as read immediately with a one-click Undo. */
+  const copyCode = async (code: string, target?: ThreadRef | null, msg?: Message | null) => {
+    try {
+      await api.copyText(code, true);
+    } catch {
+      snack("Couldn't copy the code");
+      return;
+    }
+    // Positive sender feedback when copying directly from the list/context menu.
+    if (!msg && target && "fromEmail" in target && typeof (target as ThreadRow).fromEmail === "string" && target.accountId != null) {
+      void api.otpFeedback(target.accountId, (target as ThreadRow).fromEmail, true, null).catch(() => {});
+    }
+    const markReadPref = (prefs()?.otp_mark_read ?? "1") !== "0";
+    const resolvedTarget: ThreadRef | null =
+      target ??
+      (msg
+        ? {
+            threadId: msg.threadId,
+            accountId: selectedAccount(),
+            unread: msg.unread,
+            starred: msg.starred,
+            important: msg.labelIds.includes("IMPORTANT"),
+          }
+        : null);
+    if (markReadPref && resolvedTarget?.unread) {
+      setRead(resolvedTarget, true, true);
+      snack(`Code ${code} copied · marked as read`, {
+        action: { label: "Undo", run: () => setRead(resolvedTarget, false, true) },
+      });
+    } else {
+      snack(`Code ${code} copied to clipboard`);
+    }
+  };
+
+  const openSignInLink = (href: string, msg: Message) => {
+    void openLink(href, "Sign-in link");
+    if ((prefs()?.otp_mark_read ?? "1") !== "0") {
+      const t = current() ?? {
+        threadId: msg.threadId,
+        accountId: selectedAccount(),
+        unread: msg.unread,
+        starred: msg.starred,
+        important: msg.labelIds.includes("IMPORTANT"),
+      };
+      if (t.unread) setRead(t, true, true);
+    }
+  };
+
   /** The open thread, else the row under the keyboard cursor. */
   const current = (): ThreadRef | undefined => {
     const id = selected();
@@ -756,10 +845,31 @@ export default function App() {
     let disposed = false;
     let unlisteners: (() => void)[] = [];
     let mailTimer: ReturnType<typeof setTimeout> | undefined;
+    let countsTimer: ReturnType<typeof setTimeout> | undefined;
     void Promise.all([
       onEvent<null>("mail-updated", () => {
         clearTimeout(mailTimer);
         mailTimer = setTimeout(() => setTick((n) => n + 1), 350);
+      }),
+      // Local label/read changes only refresh counts + list without reloading the open Reader.
+      onEvent<null>("counts-updated", () => {
+        clearTimeout(countsTimer);
+        countsTimer = setTimeout(() => {
+          void refetchLabels();
+          if (tabsOn()) void refetchCategoryCounts();
+          void refetchThreads();
+        }, 250);
+      }),
+      onEvent<ActionFailure>("action-failed", (fail) => {
+        if (fail.threadIds.length) {
+          setOverrides((o) => {
+            const n = { ...o };
+            for (const id of fail.threadIds) delete n[id];
+            return n;
+          });
+        }
+        snack(fail.message || "Couldn't save that change to Gmail. Reverted.", { duration: 6000 });
+        setTick((n) => n + 1);
       }),
       onEvent<boolean>("window-visibility", (vis) => setHidden(!vis)),
       onEvent<null>("accounts-changed", () => void refetchStatus()),
@@ -800,9 +910,12 @@ export default function App() {
     const goOffline = () => setOnline(false);
     window.addEventListener("online", goOnline);
     window.addEventListener("offline", goOffline);
+    let stepTimer: ReturnType<typeof setTimeout> | undefined;
     onCleanup(() => {
       disposed = true;
       clearTimeout(mailTimer);
+      clearTimeout(countsTimer);
+      clearTimeout(stepTimer);
       unlisteners.forEach((u) => u());
       window.removeEventListener("online", goOnline);
       window.removeEventListener("offline", goOffline);
@@ -810,16 +923,33 @@ export default function App() {
     void api.takePendingOpen().catch(() => null).then(openTarget);
 
     const step = (d: number) => {
-      const i = Math.min(Math.max(cursor() + d, 0), Math.max(0, rows().length - 1));
+      const list = rows();
+      if (list.length === 0) return;
+      const i = Math.min(Math.max(cursor() + d, 0), list.length - 1);
       setCursor(i);
-      if (selected() && layout() === "full" && rows()[i] && rows()[i].threadId !== selected()) openThread(rows()[i], i);
+      const target = list[i];
+      if (!target) return;
+      prefetchThread(target);
+      if (selected() && target.threadId !== selected()) {
+        clearTimeout(stepTimer);
+        if (layout() === "full") {
+          void openThread(target, i);
+        } else {
+          // Smoothly open focused row in split-pane after a brief debounce so rapid j/k never janks the reader.
+          stepTimer = setTimeout(() => {
+            if (cursor() === i && selected() && rows()[i]?.threadId === target.threadId) {
+              void openThread(target, i);
+            }
+          }, 70);
+        }
+      }
     };
     const withCurrent = (f: (t: ThreadRef) => void) => () => {
       const t = current();
       if (t) f(t);
     };
     const remove = installShortcuts({
-      // In full-page reading, j/k open the next/previous conversation (Gmail).
+      // In split or full-page reading, j/k smoothly move to the next/previous conversation.
       next: () => step(1),
       prev: () => step(-1),
       open: () => {
@@ -830,8 +960,13 @@ export default function App() {
       focusSearch: () => searchInput?.focus(),
       goto,
       copyCode: () => {
-        const code = [...messages()].reverse().find((m) => m.otpCode)?.otpCode ?? rows()[cursor()]?.otpCode;
-        if (code) void copyCode(code);
+        const otpMessage = [...messages()].reverse().find((m) => m.otpCode);
+        if (otpMessage?.otpCode) {
+          void copyCode(otpMessage.otpCode, current(), otpMessage);
+          return;
+        }
+        const focusedRow = rows()[cursor()];
+        if (focusedRow?.otpCode) void copyCode(focusedRow.otpCode, focusedRow);
       },
       compose: () => newMessage(),
       reply: (mode) => {
@@ -995,7 +1130,7 @@ export default function App() {
       openLabelPicker: (t) => void openLabelPicker(t),
       toggleStar,
       setRead,
-      copyCode: (c) => void copyCode(c),
+      copyCode: (c, t) => void copyCode(c, t),
       setSelected,
       setCategory,
       setAccountView,
@@ -1210,8 +1345,9 @@ export default function App() {
                 compactLayout={!!selected() && layout() === "right"}
                 accountColors={accountColors()}
                 onOpen={openThread}
+                onPrefetch={prefetchThread}
                 onEndReached={loadMore}
-                onCopyCode={(c) => void copyCode(c)}
+                onCopyCode={(c, t) => void copyCode(c, t)}
               />
               </div>
             </section>
@@ -1248,7 +1384,8 @@ export default function App() {
                     if (id) void loadThread(id, true);
                   }}
                   onBack={() => setSelected(null)}
-                  onCopyCode={(c) => void copyCode(c)}
+                  onCopyCode={(c, m) => void copyCode(c, current(), m)}
+                  onOpenSignInLink={(href, m) => openSignInLink(href, m)}
                   onOtpChanged={() => {
                     const id = selected();
                     if (id) void loadThread(id, true);
@@ -1421,7 +1558,10 @@ export default function App() {
           from={DEMO.otpFrom}
           code={DEMO.otpCode}
           subject={DEMO.otpSubject}
-          onCopy={() => void copyCode(DEMO.otpCode)}
+          onCopy={() => {
+            const row = rows().find((t) => t.threadId === DEMO.otpThreadId);
+            void copyCode(DEMO.otpCode, row);
+          }}
           onOpen={() => {
             setDemoToast(false);
             const list = rows();
