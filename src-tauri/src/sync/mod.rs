@@ -88,11 +88,25 @@ impl SyncError {
             _ => "Couldn't refresh mail. Retrying shortly.".into(),
         }
     }
+
+    pub fn action_friendly(&self) -> String {
+        match self {
+            SyncError::Auth(AuthError::InvalidGrant) => "Your Google sign-in expired. Please sign in again.".into(),
+            SyncError::Gmail(GmailError::Network(_)) | SyncError::Auth(AuthError::Network(_)) => {
+                "You're offline. That change was reverted.".into()
+            }
+            SyncError::Gmail(GmailError::RateLimited) => {
+                "Gmail asked us to slow down. That change was reverted.".into()
+            }
+            _ => "Couldn't save that change to Gmail. Reverted.".into(),
+        }
+    }
 }
 
 /// Handle to a running engine.
 pub struct SyncController {
     pub wake: Arc<Notify>,
+    pub imap_reconnect: Arc<Notify>,
     engine: Arc<Engine>,
     tasks: Vec<tauri::async_runtime::JoinHandle<()>>,
 }
@@ -104,7 +118,15 @@ impl SyncController {
         if manual {
             self.engine.manual.store(true, Ordering::SeqCst);
         }
+        if !self.engine.status.imap_connected() {
+            self.imap_reconnect.notify_one();
+        }
         self.wake.notify_one();
+    }
+
+    /// Interrupt IMAP IDLE backoff immediately (e.g. after sleep/wake).
+    pub fn reconnect_imap(&self) {
+        self.imap_reconnect.notify_one();
     }
 
     pub fn engine(&self) -> Arc<Engine> {
@@ -123,6 +145,25 @@ impl SyncController {
     }
 }
 
+/// A queued local-first label mutation waiting to be flushed to Gmail in FIFO
+/// order by the account's dedicated background action worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MutationJob {
+    thread_ids: Vec<String>,
+    add: Vec<String>,
+    remove: Vec<String>,
+}
+
+/// Emitted as `"action-failed"` when a queued background mutation fails
+/// remotely and has been rolled back locally in SQLite.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionFailure {
+    pub account_id: i64,
+    pub thread_ids: Vec<String>,
+    pub message: String,
+}
+
 pub fn spawn(
     app: AppHandle,
     store: Arc<Mutex<Store>>,
@@ -132,6 +173,8 @@ pub fn spawn(
     status: Arc<StatusCell>,
 ) -> SyncController {
     let wake = Arc::new(Notify::new());
+    let imap_reconnect = Arc::new(Notify::new());
+    let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
     let files_dir = app
         .path()
         .app_data_dir()
@@ -154,6 +197,7 @@ pub fn spawn(
         manual: AtomicBool::new(false),
         failures: AtomicU32::new(0),
         cooldown_until: Mutex::new(None),
+        actions_tx,
     });
     status.update(|s| {
         s.running = true;
@@ -161,12 +205,15 @@ pub fn spawn(
     });
     let (e, w) = (engine.clone(), wake.clone());
     let main = tauri::async_runtime::spawn(async move { e.run(w).await });
-    let w = wake.clone();
-    let idle = tauri::async_runtime::spawn(async move { imap_idle::run(tokens, w, status).await });
+    let (w, r) = (wake.clone(), imap_reconnect.clone());
+    let idle = tauri::async_runtime::spawn(async move { imap_idle::run(tokens, w, r, status).await });
+    let e_act = engine.clone();
+    let actions = tauri::async_runtime::spawn(async move { e_act.run_actions(actions_rx).await });
     SyncController {
         wake,
+        imap_reconnect,
         engine,
-        tasks: vec![main, idle],
+        tasks: vec![main, idle, actions],
     }
 }
 
@@ -237,6 +284,8 @@ pub struct Engine {
     retries: AtomicU32,
     /// Shared rate limit cooldown across concurrent workers to prevent thundering herd.
     cooldown_until: Mutex<Option<Instant>>,
+    /// FIFO background mutation queue (commits locally immediately, flushes to Gmail asynchronously).
+    actions_tx: tokio::sync::mpsc::UnboundedSender<MutationJob>,
 }
 
 impl Engine {
@@ -799,8 +848,22 @@ impl Engine {
         // The account's range is the one download setting: full messages for
         // everything in it (ADR 0019).
         let since = Self::window_since(&window);
-        let over_budget = |me: &Self| -> Result<bool, SyncError> {
-            me.db(|s| Ok(s.db_size()? + s.stored_attachment_bytes(None)? >= budget))
+        let mut evicted_once = false;
+        let over_budget = |me: &Self, evicted: &mut bool| -> Result<bool, SyncError> {
+            let over = me.db(|s| Ok(s.db_size()? + s.stored_attachment_bytes(None)? >= budget))?;
+            if over && !*evicted {
+                *evicted = true;
+                let keep_after = now_ms() - 30 * 86_400_000;
+                let n = me.db(|s| s.evict_bodies_to_budget(budget, keep_after))?;
+                if n > 0 {
+                    tracing::info!(evicted = n, "evicted old bodies to fit storage budget");
+                    if let Some(st) = me.app.try_state::<crate::AppState>() {
+                        st.render_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    }
+                    return me.db(|s| Ok(s.db_size()? + s.stored_attachment_bytes(None)? >= budget));
+                }
+            }
+            Ok(over)
         };
         let file_limit = crate::files::limit(&a);
 
@@ -817,7 +880,7 @@ impl Engine {
                     if self.halted() {
                         return Ok(());
                     }
-                    if over_budget(self.as_ref())? {
+                    if over_budget(self.as_ref(), &mut evicted_once)? {
                         self.status.log(
                             "warn",
                             "Storage budget reached: older messages will download when you open them",
@@ -841,7 +904,7 @@ impl Engine {
             if !pending.is_empty() {
                 self.hist_begin(&window, "files", 0, pending.len() as u32);
                 for chunk in pending.chunks(20) {
-                    if over_budget(self.as_ref())? {
+                    if over_budget(self.as_ref(), &mut evicted_once)? {
                         self.status.log(
                             "warn",
                             "Storage budget reached: other attachments download when you open them",
@@ -912,6 +975,12 @@ impl Engine {
         let bytes = raw.decode_raw().unwrap_or_default();
         let m = mime::to_new_message(raw, &bytes);
         self.db(|s| s.upsert_message(self.account_id, &m))?;
+        if let Some(st) = self.app.try_state::<crate::AppState>() {
+            st.render_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate_message(self.account_id, &m.id);
+        }
         if m.has_attachments {
             crate::files::save_from_raw(&self.files_dir, &self.store, a, &m.id, &bytes);
         }
@@ -1162,56 +1231,194 @@ impl Engine {
         Ok(())
     }
 
+    /// Local-first single-thread label change: commits to SQLite immediately,
+    /// emits lightweight `"counts-updated"`, and queues the remote Gmail call
+    /// on this account's FIFO background action worker.
     pub async fn modify_thread(&self, thread_id: &str, add: &[String], remove: &[String]) -> Result<(), SyncError> {
-        self.db(|s| s.modify_thread_labels(self.account_id, thread_id, add, remove))?;
-        let _ = self.app.emit("mail-updated", ());
-        let result = async {
-            let token = self.tokens.access_token().await?;
+        let store = self.store.clone();
+        let account_id = self.account_id;
+        let tid = thread_id.to_string();
+        let add_vec = add.to_vec();
+        let remove_vec = remove.to_vec();
+        let (a_db, r_db) = (add_vec.clone(), remove_vec.clone());
+        let tid_db = tid.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+            guard.modify_thread_labels(account_id, &tid_db, &a_db, &r_db)
+        })
+        .await
+        .map_err(|_| SyncError::Db(rusqlite::Error::InvalidQuery))??;
+        let _ = self.app.emit("counts-updated", ());
+        let _ = self.actions_tx.send(MutationJob {
+            thread_ids: vec![tid],
+            add: add_vec,
+            remove: remove_vec,
+        });
+        Ok(())
+    }
 
-            if add.iter().any(|l| l == "TRASH") {
-                self.gmail.trash_thread(&token, thread_id).await?;
-            } else if remove.iter().any(|l| l == "TRASH") {
-                self.gmail.untrash_thread(&token, thread_id).await?;
+    /// Local-first batch label change for one account: commits all threads in
+    /// a single SQLite transaction, emits `"counts-updated"`, and queues the
+    /// remote Gmail updates on the account's FIFO background action worker.
+    pub async fn modify_threads_batch(
+        &self,
+        thread_ids: &[String],
+        add: &[String],
+        remove: &[String],
+    ) -> Result<(), SyncError> {
+        if thread_ids.is_empty() {
+            return Ok(());
+        }
+        let store = self.store.clone();
+        let account_id = self.account_id;
+        let tids = thread_ids.to_vec();
+        let add_vec = add.to_vec();
+        let remove_vec = remove.to_vec();
+        let (t_db, a_db, r_db) = (tids.clone(), add_vec.clone(), remove_vec.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+            guard.modify_threads_labels_batch(account_id, &t_db, &a_db, &r_db)
+        })
+        .await
+        .map_err(|_| SyncError::Db(rusqlite::Error::InvalidQuery))??;
+        let _ = self.app.emit("counts-updated", ());
+        let _ = self.actions_tx.send(MutationJob {
+            thread_ids: tids,
+            add: add_vec,
+            remove: remove_vec,
+        });
+        Ok(())
+    }
+
+    /// Per-account FIFO mutation worker. Isolates remote Gmail calls from UI
+    /// IPC handlers and prevents rapid Archive+Undo sequences from racing.
+    /// Catches panics per job so the queue never dies (ADR 0007).
+    async fn run_actions(self: Arc<Self>, mut rx: tokio::sync::mpsc::UnboundedReceiver<MutationJob>) {
+        while let Some(job) = rx.recv().await {
+            if self.stopped.load(Ordering::Relaxed) {
+                break;
             }
-
-            if add.iter().any(|l| l == "SPAM") || remove.iter().any(|l| l == "SPAM") {
-                let msg_ids = self.db(|s| s.message_ids_for_thread(self.account_id, thread_id))?;
-                if !msg_ids.is_empty() {
-                    self.gmail.batch_modify_messages(&token, &msg_ids, add, remove).await?;
+            match AssertUnwindSafe(self.execute_mutation_job(&job)).catch_unwind().await {
+                Ok(()) => {}
+                Err(p) => {
+                    tracing::error!(
+                        account = self.account_id,
+                        panic = %panic_text(&p),
+                        "action worker panicked on mutation job"
+                    );
                 }
             }
+        }
+    }
 
-            let clean_add: Vec<String> = add.iter().filter(|l| *l != "TRASH" && *l != "SPAM").cloned().collect();
-            let clean_remove: Vec<String> = remove
-                .iter()
-                .filter(|l| *l != "TRASH" && *l != "SPAM")
-                .cloned()
-                .collect();
-            if !clean_add.is_empty() || !clean_remove.is_empty() {
-                match self
-                    .gmail
-                    .modify_thread(&token, thread_id, &clean_add, &clean_remove)
-                    .await
-                {
+    async fn execute_mutation_job(&self, job: &MutationJob) {
+        let mut failed: Vec<String> = Vec::new();
+        let mut last_err: Option<SyncError> = None;
+        for tid in &job.thread_ids {
+            if self.stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Err(e) = self.apply_remote_thread(tid, &job.add, &job.remove).await {
+                tracing::warn!(account = self.account_id, error = %e, "queued thread mutation failed; rolling back");
+                failed.push(tid.clone());
+                last_err = Some(e);
+            }
+        }
+        if !failed.is_empty() {
+            let store = self.store.clone();
+            let account_id = self.account_id;
+            let failed_db = failed.clone();
+            let rollback_add = job.remove.clone();
+            let rollback_remove = job.add.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.modify_threads_labels_batch(account_id, &failed_db, &rollback_add, &rollback_remove);
+            })
+            .await;
+            let _ = self.app.emit("mail-updated", ());
+            let message = last_err
+                .as_ref()
+                .map(|e| e.action_friendly())
+                .unwrap_or_else(|| "Couldn't save that change to Gmail. Reverted.".to_string());
+            let _ = self.app.emit(
+                "action-failed",
+                ActionFailure {
+                    account_id: self.account_id,
+                    thread_ids: failed,
+                    message,
+                },
+            );
+        }
+    }
+
+    async fn apply_remote_thread(&self, thread_id: &str, add: &[String], remove: &[String]) -> Result<(), SyncError> {
+        let mut token = self.tokens.access_token().await?;
+
+        if add.iter().any(|l| l == "TRASH") {
+            match self.gmail.trash_thread(&token, thread_id).await {
+                Err(GmailError::Unauthorized) => {
+                    self.tokens.invalidate().await;
+                    token = self.tokens.access_token().await?;
+                    self.gmail.trash_thread(&token, thread_id).await?;
+                }
+                r => r?,
+            }
+        } else if remove.iter().any(|l| l == "TRASH") {
+            match self.gmail.untrash_thread(&token, thread_id).await {
+                Err(GmailError::Unauthorized) => {
+                    self.tokens.invalidate().await;
+                    token = self.tokens.access_token().await?;
+                    self.gmail.untrash_thread(&token, thread_id).await?;
+                }
+                r => r?,
+            }
+        }
+
+        if add.iter().any(|l| l == "SPAM") || remove.iter().any(|l| l == "SPAM") {
+            let store = self.store.clone();
+            let account_id = self.account_id;
+            let tid = thread_id.to_string();
+            let msg_ids = tauri::async_runtime::spawn_blocking(move || {
+                let guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                guard.message_ids_for_thread(account_id, &tid)
+            })
+            .await
+            .map_err(|_| SyncError::Db(rusqlite::Error::InvalidQuery))??;
+            if !msg_ids.is_empty() {
+                match self.gmail.batch_modify_messages(&token, &msg_ids, add, remove).await {
                     Err(GmailError::Unauthorized) => {
                         self.tokens.invalidate().await;
-                        let token = self.tokens.access_token().await?;
-                        self.gmail
-                            .modify_thread(&token, thread_id, &clean_add, &clean_remove)
-                            .await?;
+                        token = self.tokens.access_token().await?;
+                        self.gmail.batch_modify_messages(&token, &msg_ids, add, remove).await?;
                     }
                     r => r?,
                 }
             }
-            Ok::<_, SyncError>(())
         }
-        .await;
-        if let Err(e) = &result {
-            tracing::warn!(error = %e, "modify thread failed; rolling back");
-            self.db(|s| s.modify_thread_labels(self.account_id, thread_id, remove, add))?;
-            let _ = self.app.emit("mail-updated", ());
+
+        let clean_add: Vec<String> = add.iter().filter(|l| *l != "TRASH" && *l != "SPAM").cloned().collect();
+        let clean_remove: Vec<String> = remove
+            .iter()
+            .filter(|l| *l != "TRASH" && *l != "SPAM")
+            .cloned()
+            .collect();
+        if !clean_add.is_empty() || !clean_remove.is_empty() {
+            match self
+                .gmail
+                .modify_thread(&token, thread_id, &clean_add, &clean_remove)
+                .await
+            {
+                Err(GmailError::Unauthorized) => {
+                    self.tokens.invalidate().await;
+                    token = self.tokens.access_token().await?;
+                    self.gmail
+                        .modify_thread(&token, thread_id, &clean_add, &clean_remove)
+                        .await?;
+                }
+                r => r?,
+            }
         }
-        result
+        Ok(())
     }
 
     async fn delta_sync(&self, start: &str) -> Result<usize, SyncError> {

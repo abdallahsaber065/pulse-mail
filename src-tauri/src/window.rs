@@ -36,6 +36,8 @@ pub fn show_main(app: &AppHandle) {
     let _ = window.show();
     let _ = window.set_focus();
     let _ = window.emit("window-visibility", true);
+    // Event-driven 24h update check when reopening the window (zero idle wakeups).
+    tauri::async_runtime::spawn(crate::update::maybe_auto_check(app.clone(), true));
     // Open/reopen marker for the PLAN.md window-latency targets.
     tracing::info!(
         ms = crate::started().elapsed().as_millis() as u64,
@@ -93,12 +95,14 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
                 } else {
                     let _ = window.hide();
                 }
+                schedule_idle_trim(window.app_handle());
             }
             // destroy: let it close; RunEvent::ExitRequested keeps the app alive.
         }
         WindowEvent::Focused(false) => {
             if window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(true) {
                 let _ = window.emit("window-visibility", false);
+                schedule_idle_trim(window.app_handle());
             }
         }
         WindowEvent::Focused(true) => {
@@ -106,4 +110,34 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
         }
         _ => {}
     }
+}
+
+/// After the main window stays hidden/minimized for 2 minutes, clear the
+/// in-memory frame cache and ask SQLite to release spare page-cache memory.
+fn schedule_idle_trim(app: &AppHandle) {
+    static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        PENDING.store(false, Ordering::Release);
+        let still_hidden = app
+            .get_webview_window(MAIN)
+            .is_none_or(|w| !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(false));
+        if !still_hidden {
+            return;
+        }
+        if let Some(state) = app.try_state::<AppState>() {
+            state.render_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let store = state.store.clone();
+            let read_store = state.read_store.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let _ = store.lock().unwrap_or_else(|e| e.into_inner()).shrink_memory();
+                let _ = read_store.lock().unwrap_or_else(|e| e.into_inner()).shrink_memory();
+            })
+            .await;
+        }
+    });
 }

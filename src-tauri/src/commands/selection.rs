@@ -119,7 +119,7 @@ pub async fn create_selection(
     source: SelectionSource,
 ) -> CmdResult<SelectionInfo> {
     let ticket = selections.reserve();
-    let store = state.store.clone();
+    let store = state.read_store.clone();
     let keys = match source {
         SelectionSource::Threads { threads } => {
             validate_keys(&threads)?;

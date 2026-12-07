@@ -200,4 +200,12 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE messages ADD COLUMN list_unsubscribe TEXT;
     "#,
+    // 12: LRU body eviction tracking + covering indexes for contact autocomplete,
+    // cache eviction scans, and unified-inbox label queries.
+    r#"
+    ALTER TABLE messages ADD COLUMN last_opened_at INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX messages_from_email ON messages(from_email COLLATE NOCASE, internal_date DESC);
+    CREATE INDEX messages_evict ON messages(account_id, body_loaded, is_starred, last_opened_at, internal_date) WHERE body_loaded = 1;
+    CREATE INDEX message_labels_label_acct ON message_labels(label_id, account_id, message_id);
+    "#,
 ];

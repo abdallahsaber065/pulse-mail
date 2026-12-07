@@ -63,6 +63,13 @@ export interface AccountStorage {
   filesBytes: number;
 }
 
+export interface CacheMaintenanceResult {
+  beforeBytes: number;
+  afterBytes: number;
+  evicted: number;
+  healthy: boolean;
+}
+
 export interface Account {
   id: number;
   email: string;
@@ -134,6 +141,8 @@ export interface Prefs {
   images: "ask" | "always";
   email_dark: "smart" | "original";
   otp_autocopy: "0" | "1";
+  /** Mark a verification email as read when copying its code or opening its sign-in link. */
+  otp_mark_read: "0" | "1";
   clipboard_clear_secs: "0" | "30" | "60" | "120";
   otp_lockscreen: "hide" | "show";
   undo_send_secs: "0" | "5" | "10" | "20" | "30";
@@ -149,10 +158,37 @@ export interface Prefs {
   update_auto_download: "0" | "1";
 }
 
-/** An update announced by the updater (GitHub Releases manifest). */
-export interface UpdateAvail {
-  version: string;
+/** Emitted when a queued background label change fails on Gmail and is rolled back locally. */
+export interface ActionFailure {
+  accountId: number;
+  threadIds: string[];
+  message: string;
+}
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "upToDate"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "installing"
+  | "error";
+
+/** Full in-app updater state snapshot owned by Rust (`src-tauri/src/update.rs`). */
+export interface UpdateState {
+  phase: UpdatePhase;
+  currentVersion: string;
+  version: string | null;
+  date: string | null;
   notes: string;
+  releaseUrl: string | null;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  lastCheckedAt: number | null;
+  dismissedVersion: string | null;
+  error: string | null;
+  canAutoInstall: boolean;
 }
 
 export type PrefKey = keyof Prefs;

@@ -1,5 +1,6 @@
 // Pure helpers for multi-account status and the history download (H1).
-import type { History, SyncStatus, SyncWindow } from "./types";
+import { avatarHue } from "./format";
+import type { Account, History, SyncStatus, SyncWindow } from "./types";
 
 export const WINDOWS: { id: SyncWindow; label: string; short: string }[] = [
   { id: "30d", label: "Last 30 days", short: "30 days" },
@@ -9,6 +10,11 @@ export const WINDOWS: { id: SyncWindow; label: string; short: string }[] = [
 ];
 
 export const windowLabel = (w: SyncWindow) => WINDOWS.find((x) => x.id === w)?.label ?? w;
+
+/** Account badge/stripe color (custom color if set, else deterministic email hue). */
+export function accountColor(a: Pick<Account, "color" | "email" | "displayName">): string {
+  return a.color || `hsl(${avatarHue(a.email || a.displayName)} 45% 45%)`;
+}
 
 /**
  * One status for the chip and the top bar from every account's status.

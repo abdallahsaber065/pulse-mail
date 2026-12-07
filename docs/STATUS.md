@@ -1,14 +1,14 @@
 # Status: what works today
 
-## Current Release: v0.4.1 (2026-10-27)
+## Current Release: v0.5.0 (2026-12-07)
 
-Release highlights since v0.4.0 (full list in [CHANGELOG.md](../CHANGELOG.md)):
-official installers embed this project's Google Desktop client so Sign in
-with Google works without your own Cloud project; a public site
-(privacy/terms) at https://pulsemail.abdallahsaber.eu.cc/; demo
-mailbox for contributors (`pnpm dev`). Windows remains the daily-driver
-platform; macOS and Linux are experimental (see the release table in
-[README.md](../README.md)).
+Release highlights since v0.4.4 (full list in [CHANGELOG.md](../CHANGELOG.md)):
+WAL read/write separation, per-account background action queue, batch triage,
+smart OTP auto-mark-read, custom label creation & picker, split-pane
+auto-advance & prefetching, cache eviction/maintenance, and a state-machine
+in-app updater with download progress and Restart & install. Windows remains
+the daily-driver platform; macOS (Apple Silicon) and Linux are experimental
+(see the release table in [README.md](../README.md)).
 
 - **v0.4.1 launch (2026-10-27):** README is conversion-oriented (GIF,
   downloads, OAuth user-cap). `pnpm dev` still uses the in-process mock;
@@ -152,33 +152,34 @@ yet exercised against the real account.
 | Per-account settings page | Done (untested live) | Name, color, Google profile reconnect, notifications, download range, attachments policy, storage, sync, signature, remove. Google photos are cached raster data; custom names override Google | `SettingsPanel.tsx` (`AccountPage`), `set_account_settings`, `account_storage`, `auth/profile.rs` |
 | Lazy bodies on open | Done | Older bodies download when opened | `commands::load_thread` |
 | Incremental sync (history.list) | Done | Adds, deletes, label changes; history 404 → fresh first sync and re-download of the range | `Engine::delta_sync` |
-| IMAP IDLE push | Done | INBOX only, per account; re-IDLE every 20 min; backoff 1 → 60 s | `sync/imap_idle.rs` |
+| IMAP IDLE push | Done | INBOX only, per account; re-IDLE every 20 min; backoff 1 → 60 s; instant reconnect trigger on sleep/wake & network restore (`imap_reconnect`) | `sync/imap_idle.rs` |
 | Polling fallback | Done | 60 s while IMAP is down, 15 min safety poll while up | `sync/mod.rs` |
 | Quiet background checks | Done | Push deltas, polls and retries don't show the top bar or change the chip ("Live · now" / "Live · 2m"). They appear only in the chip popover's activity list. One failed background check is logged, not shown; the chip shows an error after two in a row or for sign-in problems. Catch-ups of ≥ 25 messages count as long work | `SyncStatus.foreground`, `LOUD_DELTA`, `lib/sync-view.ts` |
 | Top progress bar | Done | Only for user-started or long work (first sync, history download, manual refresh). Appears after 400 ms, stays at least 600 ms | `SyncIndicator.tsx::TopProgress` |
 | Rate limits | Done | 429/403 rate reasons retried with backoff; batches paced ≥ 1 s | `gmail.rs` |
 | Panic isolation | Done | Sync passes, background job and IMAP loop run under `catch_unwind` | ADR 0007 |
-| Labels and counts | Done | Synced from Gmail; sidebar unread counts are computed live from the local cache (`list_labels`), so local actions update them immediately | `Engine::sync_labels`, `store::list_labels` |
+| Labels and counts | Done | Synced from Gmail + live custom label creation (`create_label`); sidebar unread counts computed live from local cache (`list_labels`) | `Engine::sync_labels`, `commands::create_label`, `store/labels.rs` |
 
 ### Reading and rendering
 
 | Feature | State | Notes | Code |
 | --- | --- | --- | --- |
-| Thread list | Done | Virtualized, pages by 200 on scroll, unread bold, OTP chip, density | `ThreadList.tsx` |
-| HTML rendering | Done | Rust sanitizer (ammonia allowlist + CSS sanitizer) → `srcdoc` iframe `sandbox="allow-scripts"` (opaque origin) with a frame CSP whose only script is our SHA-256-pinned helper (auto-height, link interception, quote folding "•••"). Verified in Chrome that injected scripts/handlers don't run | `render/`, `EmailFrame.tsx`, ADR 0015 |
+| Thread list | Done | Virtualized with `contain: layout style`, pages by 50/200 on scroll, unread bold, OTP chip, density, adaptive 2-line compact mode in right split pane, multi-account color stripe in unified inbox, 90 ms hover prefetching, per-view scroll restoration | `ThreadList.tsx` |
+| HTML rendering | Done | Rust sanitizer (ammonia allowlist + CSS sanitizer) + 24-entry LRU `RenderCache` (ADR 0029) → `srcdoc` iframe `sandbox="allow-scripts"` with pinned SHA-256 frame script, 64-entry iframe height cache + fade-in, multi-message conversation folding | `render/`, `commands/mail.rs`, `EmailFrame.tsx`, `Reader.tsx`, ADR 0015 |
 | Remote images | Done | Blocked by default with a bar; "Show images" / always for this sender. Fetched by Rust through a privacy proxy (public IPs only, no cookies or referrer, type sniffing, size caps), inlined as `data:`; known trackers dropped. Blocked images keep a light placeholder instead of a large gap | `render/proxy.rs` |
 | Dark mode for mail | Done | Smart dark, or the sender's original colors | `email_dark` pref |
 | Links | Done | Opened in the system browser via `open_external` (http/https/mailto only); warns when the visible text names a different domain | `lib/links.ts` |
-| Attachments | Done | Listed with size/type; Open / Save (Mark-of-the-Web written; dangerous types are never opened directly); `cid:` inline images render | `commands/mail.rs`, `sync/mime.rs` |
+| Attachments | Done | Listed with size/type; in-app preview (image/SVG, spreadsheet, PDF, DOCX, text) with zoom (`- 100% + Reset`), Open / Save (Mark-of-the-Web written; dangerous types never opened directly); `cid:` inline images render | `commands/mail.rs`, `AttachmentPreview.tsx` |
 | Print | Done | From the reader | `Reader.tsx` |
-| Reading pane modes | Done | Side pane / below list / full view (Settings → Open emails). Falls back to full view when the window is too small (side needs ≥ 1024 px wide, bottom ≥ 640 px tall). In full view, j/k open the next/previous conversation | `lib/pane.ts`, `App.tsx` |
-| Archive, star, read/unread | Done | Optimistic with rollback; Undo for archive | `Engine::modify_thread` |
-| Delete / trash, spam, snooze, label editing | Not started | | |
-| Search | Done (untested live) | Local FTS5 first (understands `from:`, `subject:`, `is:unread/read/starred`, `has:attachment`, phrases). 450 ms later Gmail's own search runs on every account with the full query (all Gmail operators: `in:`, `label:`, `before:`, `-x`, `OR`…); missing messages are fetched as metadata and merged by thread. Banner: "Searching all of Gmail…" / "Results from Gmail and this PC". Spam/trash excluded locally | `store/query.rs`, `Engine::server_search`, `lib/search.ts` |
-| Compose / reply / reply all / forward | Done (untested live: no real send made) | Docked sheet; From picker; To/Cc/Bcc, subject; **rich editor** (TipTap: bold/italic/underline/strike, lists, quote, links with Ctrl+K, RTL per block, [ADR 0020](decisions/0020-compose-editor.md)); HTML re-sanitized in Rust, text alternative included; attachments by picker or drag-drop (25 MB total, upload endpoint over 3 MB); forward re-attaches the original files; per-account signature. Autosaves to Gmail Drafts; Esc saves and closes. Reply keeps Reply-To/threading. MIME built in Rust (`mail-builder`) | `compose/`, `commands/compose.rs`, `Compose.tsx` |
-| Undo send | Done | Send saves the draft, then waits the undo delay (setting `undo_send_secs`) before `drafts.send`; Undo in the snackbar cancels and reopens the draft. Result arrives as a `send-result` event | `commands/compose.rs::send_message`, `cancel_send` |
-| Keyboard shortcuts | Done | j/k, o/Enter, u/Esc, /, e, s, Shift+I/U, g+i/s/t/d, Shift+R, `,`, ?, c compose, r/a/f reply / reply all / forward, Ctrl+Enter send, Shift+C copy code, Ctrl+K palette | `lib/shortcuts.ts` |
-| Command palette (Ctrl+K) | Done | Fuzzy-ranked: conversation actions, compose/reply, go to folder or label, switch account, layout, theme, settings, shortcuts, "Search mail for…" | `CommandPalette.tsx`, `lib/palette.ts` |
+| Reading pane modes | Done | Side pane / below list / full view (Settings → Open emails). Falls back to full view when the window is too small (side needs ≥ 1024 px wide, bottom ≥ 640 px tall). In split and full views, `j`/`k` move smoothly (70 ms debounce + prefetch in split pane), and Archive/Trash/Spam auto-advance to the next thread in split pane | `lib/pane.ts`, `App.tsx` |
+| Archive, star, read/unread | Done | Local-first SQLite commit + per-account FIFO background mutation worker (`ActionQueue`, ADR 0030) with rollback & `"action-failed"` notice; Undo for archive; Archive also removes active custom label when viewing a label; single-transaction `modify_threads_batch` for bulk triage in `SelectionToolbar` | `sync/mod.rs`, `use-thread-actions.ts`, `use-selection.ts`, `SelectionToolbar.tsx` |
+| Trash, spam & label editing | Done (untested live with real Gmail writes) | Move to Trash (`#`), Report Spam (`!`), Move to Inbox / Not spam recovery actions; searchable `LabelPicker` modal (`l`) + inline custom label creation (`create_label`). Verified via unit tests + demo mock | `LabelPicker.tsx`, `commands::create_label`, `Engine::modify_thread` |
+| Snooze | Not started | Scheduled/deferred snooze not implemented yet | |
+| Search | Done (untested live) | Local FTS5 first on dedicated WAL `read_store` (two-phase query pushdown; understands `from:`, `subject:`, `is:unread/read/starred`, `has:attachment`, phrases). 450 ms later Gmail's own search runs on every account with the full query (`in:`, `label:`, `before:`, `-x`, `OR`…); manual FTS rebuild in Settings | `store/query.rs`, `Engine::server_search`, `lib/search.ts` |
+| Compose / reply / reply all / forward | Done (untested live: no real send made) | Docked sheet; From picker; To/Cc/Bcc recipient pill chips with debounced contact autocomplete; **rich editor** (TipTap: bold/italic/underline/strike, lists, quote, links with Ctrl+K, RTL per block, [ADR 0020](decisions/0020-compose-editor.md)); idle chunk preload + dismissible loading fallback; autosave to Drafts | `compose/`, `commands/compose.rs`, `Compose.tsx`, `use-compose.ts` |
+| Undo send | Done | Send saves the draft, then waits the undo delay (setting `undo_send_secs`) before `drafts.send`; Undo in the snackbar cancels and reopens the draft. Result arrives as a `send-result` event | `use-compose.ts`, `commands/compose.rs::send_message` |
+| Keyboard shortcuts | Done | j/k, o/Enter, u/Esc, /, e, #, !, s, l, Shift+I/U, g+i/s/t/d, Ctrl+0/1..9 switch accounts, Shift+R, `,`, ?, c compose, r/a/f reply/all/forward, Ctrl+Enter send, Shift+C copy code, Ctrl+K palette (grouped modal) | `lib/shortcuts.ts`, `ShortcutsHelp.tsx` |
+| Command palette (Ctrl+K) | Done | Fuzzy-ranked: conversation/recovery/label actions, compose/reply, go to folder or label, switch account (`Ctrl+0..9`), layout, theme, settings, shortcuts | `CommandPalette.tsx`, `lib/build-palette.ts` |
 
 ### Notifications and codes
 
@@ -188,7 +189,7 @@ yet exercised against the real account.
 | Notification mode per account | Done | All / codes only / off, chosen in onboarding and in Settings → Accounts; global quiet hours in Settings → Notifications | `accounts.notify`, `prefs.quiet_*` |
 | OTP extraction (v2) | Done (corpus-tested; untested on live new mail) | Scored pipeline: WebOTP line, multilingual keywords (EN/AR/FR/ES/DE + CJK), split and prefixed codes, Arabic-Indic and full-width digits, HTML emphasis, filters for dates, times, phones, money, URLs, footers and promos, expiry, confidence (store ≥ 50, toast ≥ 60). Magic sign-in links get an "Open" card. "Not a code" and copy feedback per sender. Corpus 90 samples: P/R 1.00/1.00; former holdout 20 now passes as a regression set ([ADR 0022](decisions/0022-otp-pipeline.md)). Cached mail re-scored once at startup | `otp/`, `Reader.tsx` |
 | Inbox tabs (Gmail categories) | Done (untested live in the UI) | Primary / Promotions / Social / Updates / Forums from Gmail's `CATEGORY_*` labels, with unread counts. Off by default (Gmail's API can't tell if the user uses tabs; the single inbox matches Gmail with tabs off); per-account switch, "Move to <tab>" in the palette, Important marker, "Primary + codes" notifications ([ADR 0021](decisions/0021-gmail-category-tabs.md)) | `InboxTabs.tsx`, `store::list_threads_in`, `category_counts` |
-| Copy code (toast, chip, banner, Shift+C) | Done | Written with the Windows formats that keep it out of Clipboard History, cloud clipboard and clipboard monitors; cleared after 60 s if unchanged (setting); auto-copy off by default (setting) | `secure_clipboard.rs`, `lib.rs::copy_secret` |
+| Copy code (toast, chip, banner, Shift+C) | Done | Written with the Windows formats that keep it out of Clipboard History, cloud clipboard and clipboard monitors; cleared after 60 s if unchanged (setting); auto-copy off by default (setting); marks unread verification mail as read with snackbar Undo (`otp_mark_read`, default on, works from in-app pills/banner/palette/shortcut and Windows/Linux toasts) | `secure_clipboard.rs`, `lib.rs::copy_secret`, `notify/mod.rs`, `App.tsx` |
 | Codes off the lock screen | Done | While the session is locked the toast hides the code | `notify::session_locked` |
 
 ### App shell and settings
@@ -203,7 +204,7 @@ yet exercised against the real account.
 | App icon | Done | Full brand icon suite (tray, taskbar, installer, toast) since `6555d4b` |
 | Installer (NSIS, per-user) | Partial | Configured, never installed on the PC |
 | Tray unread badge | Done | Taskbar overlay with the unread count ("9+" above nine), a dot on the tray icon, per-account tooltip; updates 400 ms after mail changes | `badge.rs`, `tray.rs` |
-| Auto-update | Done | GitHub Releases + minisign (`update.rs`, ADR 0027). Check once after launch; install waits for a click. |
+| Auto-update | Done (untested live across two releases) | GitHub Releases `latest.json` + Ed25519 minisign (`update.rs`, ADR 0027). State-machine `UpdateManager` with 45 s startup + 24 h event-driven window-open check (no polling), manual check & download with byte progress, auto-download toggle, persistent TopBar pill, `UpdateDialog` modal, Settings → System → Updates card, tray menu & Command Palette actions, and clean WAL checkpoint + sync shutdown before restart. | `update.rs`, `UpdateDialog.tsx`, `TopBar.tsx`, `SettingsPanel.tsx`, `tray.rs` |
 | Code signing (Authenticode / Apple notarization) | Not started | Updater signatures exist; OS SmartScreen / Gatekeeper still warn. |
 
 ### Platforms
@@ -249,5 +250,5 @@ VERIFY-LIVE.md §7). Local time for quiet hours comes from
 3. **Dev toasts show PowerShell** as the sender.
 4. **IMAP watches INBOX only**; other labels catch up on the 15-min poll.
 5. **Cache not encrypted at rest** (relies on the Windows account / BitLocker). Next step: SQLCipher with a DPAPI-protected key (V2), see SECURITY.md.
-6. **Account rail and Ctrl+1…9 account switching not built.**
-7. **Body eviction** above the storage budget isn't implemented; the download simply stops adding bodies at the budget. (`PRAGMA optimize` + FTS merge run after sync passes; VACUUM and integrity checks are still open, ROADMAP H3.)
+6. **Account rail** not built (`Ctrl+0` / `Ctrl+1…9` account switching and unified inbox color stripes are implemented).
+7. **Automatic background LRU eviction** only runs when `history_download` hits `storage_budget_mb` (manual `Free up space`, `Compact cache` / `VACUUM`, `PRAGMA quick_check`, and `Rebuild search index` are available in Settings → Storage; periodic timer eviction is not enabled).

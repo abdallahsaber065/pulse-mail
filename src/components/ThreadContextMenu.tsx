@@ -12,7 +12,7 @@ interface Props {
   inInbox: boolean;
   actions: RowActions;
   onClose(): void;
-  onCopyCode?(code: string): void;
+  onCopyCode?(code: string, thread: ThreadRow): void;
 }
 
 export default function ThreadContextMenu(p: Props) {
@@ -83,6 +83,7 @@ export default function ThreadContextMenu(p: Props) {
   }) => (
     <button
       type="button"
+      role="menuitem"
       class={`flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-xs text-left transition-colors ${
         item.danger
           ? "text-danger hover:bg-danger/10"
@@ -145,33 +146,63 @@ export default function ThreadContextMenu(p: Props) {
         onClick={(t) => p.actions.toggleImportant(t)}
       />
 
+      {/* Labels */}
+      <Show when={p.actions.labelPicker}>
+        <MenuItem
+          icon="label"
+          label="Labels…"
+          shortcut="l"
+          onClick={(t) => p.actions.labelPicker!(t)}
+        />
+      </Show>
+
+      {/* Move to Inbox / Not spam */}
+      <Show when={p.actions.untrash}>
+        <MenuItem
+          icon="unarchive"
+          label="Move to Inbox"
+          onClick={(t) => p.actions.untrash!(t)}
+        />
+      </Show>
+      <Show when={p.actions.notSpam}>
+        <MenuItem
+          icon="checkCircle"
+          label="Not spam"
+          onClick={(t) => p.actions.notSpam!(t)}
+        />
+      </Show>
+
       {/* Archive */}
       <Show when={p.actions.archive}>
         <MenuItem
           icon="archive"
-          label="Archive"
+          label={p.actions.archiveTitle ?? "Archive"}
           shortcut="e"
           onClick={(t) => p.actions.archive!(t)}
         />
       </Show>
 
       {/* Trash */}
-      <MenuItem
-        icon="trash"
-        label="Move to trash"
-        shortcut="#"
-        danger
-        onClick={(t) => p.actions.trash(t)}
-      />
+      <Show when={!p.actions.untrash}>
+        <MenuItem
+          icon="trash"
+          label="Move to trash"
+          shortcut="#"
+          danger
+          onClick={(t) => p.actions.trash(t)}
+        />
+      </Show>
 
       {/* Spam */}
-      <MenuItem
-        icon="spam"
-        label="Report spam"
-        shortcut="!"
-        danger
-        onClick={(t) => p.actions.markSpam(t)}
-      />
+      <Show when={!p.actions.notSpam}>
+        <MenuItem
+          icon="spam"
+          label="Report spam"
+          shortcut="!"
+          danger
+          onClick={(t) => p.actions.markSpam(t)}
+        />
+      </Show>
 
       {/* Move to Category */}
       <Show when={p.actions.moveToCategory}>
@@ -183,6 +214,7 @@ export default function ThreadContextMenu(p: Props) {
           {(c) => (
             <button
               type="button"
+              role="menuitem"
               class="flex h-7 w-full items-center gap-2 rounded-lg px-2.5 text-xs text-left text-muted hover:bg-hover hover:text-text transition-colors"
               onClick={(e) => {
                 e.stopPropagation();
@@ -202,22 +234,22 @@ export default function ThreadContextMenu(p: Props) {
         <MenuItem
           icon="copy"
           label={`Copy Code: ${p.thread.otpCode}`}
-          shortcut="c"
-          onClick={() => {
-            if (p.onCopyCode) p.onCopyCode(p.thread.otpCode!);
-            else copyText(p.thread.otpCode!, "Verification code copied");
+          shortcut="Shift+C"
+          onClick={(t) => {
+            if (p.onCopyCode && t.otpCode) p.onCopyCode(t.otpCode, t);
+            else if (t.otpCode) copyText(t.otpCode, "Verification code copied");
           }}
         />
       </Show>
       <MenuItem
         icon="copy"
         label="Copy subject"
-        onClick={() => copyText(p.thread.subject || "(no subject)", "Subject copied to clipboard")}
+        onClick={(t) => copyText(t.subject || "(no subject)", "Subject copied to clipboard")}
       />
       <MenuItem
         icon="copy"
         label="Copy thread ID"
-        onClick={() => copyText(p.thread.threadId, "Thread ID copied to clipboard")}
+        onClick={(t) => copyText(t.threadId, "Thread ID copied to clipboard")}
       />
     </div>
   );

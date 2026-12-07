@@ -49,7 +49,9 @@ enum ImapError {
 }
 
 /// Runs forever (until the task is aborted), reconnecting with backoff.
-pub async fn run(tokens: Arc<TokenManager>, wake: Arc<Notify>, status: Arc<StatusCell>) {
+/// `reconnect` interrupts any backoff wait immediately (e.g. on wake from
+/// sleep or network change).
+pub async fn run(tokens: Arc<TokenManager>, wake: Arc<Notify>, reconnect: Arc<Notify>, status: Arc<StatusCell>) {
     use futures::FutureExt;
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -81,12 +83,24 @@ pub async fn run(tokens: Arc<TokenManager>, wake: Arc<Notify>, status: Arc<Statu
             tokens.invalidate().await;
         }
         if let ImapError::Auth(crate::auth::oauth::AuthError::InvalidGrant) = e {
-            // Sign-in revoked: the engine reports it; check rarely.
-            tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+            // Sign-in revoked: the engine reports it; check rarely unless nudged.
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(15 * 60)) => {}
+                _ = reconnect.notified() => {
+                    backoff = Duration::from_secs(1);
+                }
+            }
             continue;
         }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(MAX_BACKOFF);
+        let nudged = tokio::select! {
+            _ = tokio::time::sleep(backoff) => false,
+            _ = reconnect.notified() => true,
+        };
+        backoff = if nudged {
+            Duration::from_secs(1)
+        } else {
+            (backoff * 2).min(MAX_BACKOFF)
+        };
     }
 }
 

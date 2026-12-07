@@ -138,6 +138,45 @@ and export (R4), drag and drop (R5), mini window (R6), CI (M3).
 
 ## Progress log
 
+- **2026-12-07 (in-app update handler, ADR 0027 amendment):** Upgraded the
+  self-updater (`src-tauri/src/update.rs`) into a serialized, panic-isolated
+  `UpdateManager` state machine (`update_status`, `update_check`,
+  `update_download`, `update_install`, `update_dismiss`) emitting `"update-state"`
+  with throttled byte progress. Fixed the silent manual check bug when
+  `update_auto_download=1`, added HTTPS GitHub host validation + semver release
+  URL checks, retained minisign-verified bytes across install retries, added
+  event-driven 24 h re-checks on window open (zero background polling), and
+  stopped sync engines + checkpointed SQLite WAL with `installing_update` exit
+  gating before launching installers. Added persistent `TopBar` update chip,
+  accessible `UpdateDialog` (safe plain-text release notes, progress bar,
+  Restart & install), dedicated Settings → System → Updates card, dynamic tray
+  menu item, Command Palette entries, interactive demo updater (`mock.ts`), and
+  `CHANGELOG.md` release-notes extraction + signing-key check in `release.yml`.
+
+- **2026-12-07 (responsiveness, WAL read separation, action queue & smooth navigation, ADR 0030):**
+  Separated UI SQLite reads onto a dedicated WAL read-only connection
+  (`AppState.read_store`, `PRAGMA query_only = ON`, `busy_timeout = 5000`) and
+  converted remaining sync DB/I/O IPC commands (`get_status`, `get_thread`,
+  `account_storage`, `otp_feedback`, `copy_text`, `set_destroy_on_close`,
+  `set_notifications`, `set_image_sender`, `set_pref`) to `async` +
+  `spawn_blocking`, firing `touch_thread` off the critical path in `get_thread`.
+  Added a per-account FIFO background mutation worker (`Engine::run_actions`,
+  panic-isolated) and allowlisted `modify_threads_batch` so single and bulk
+  actions commit locally in SQLite immediately, emit lightweight
+  `"counts-updated"` (refreshing counts/list/tray without reloading the open
+  `Reader`), and flush to Gmail asynchronously with rollback + `"action-failed"`
+  on failure. Added `otp_mark_read` pref (default `"1"`, Settings → Alerts →
+  Verification codes) so copying a verification code (row pill, context menu,
+  Reader banner, `Shift+C`, Command Palette, demo toast, and native Windows/Linux
+  toast "Copy code" button) or opening a sign-in link marks unread verification
+  mail as read with positive OTP feedback and a snackbar Undo. Smoothed
+  navigation with `EmailFrame` 64-entry LRU height caching + fade-in, 90 ms
+  hover & cursor thread/`RenderCache` prefetching, per-view scroll restoration,
+  `contain: layout style` rows, split-pane auto-advance on Archive/Trash/Spam,
+  and 70 ms debounced split-pane `j`/`k` switching. Gates: 150 Rust tests,
+  `clippy -D warnings`, `cargo fmt --check`, 61 UI vitest, `tsc --noEmit`,
+  `vite build`, `pnpm audit`, and live demo browser verification.
+
 - **2026-11-01 (sign-in longevity):** Logs showed the refresh token, not the
   access token, being rejected (`invalid_grant`) 2.3 days after a fresh
   consent, while the second account's token on the same client survived 12+
@@ -332,6 +371,12 @@ and export (R4), drag and drop (R5), mini window (R6), CI (M3).
   Bulk exclusions, Stop, failure retention, scope reset and search retry
   were exercised. Current entry: 214.93 kB / 71.83 kB gzip; compose remains
   deferred (393.64 kB). No native performance or live Gmail-write claim.
+
+- **2026-12-06 (`feat/modernize-optimize`):** 4-wave modernization, caching, UI/UX polish, and daily-driver completion:
+  - *Wave 1 (Cache & Perf)*: Migration 12 (`last_opened_at`, covering indexes); two-phase query pushdown in `list_threads_in` and `search_page`; batched attachments in `get_thread`; LRU `evict_bodies_to_budget`, `compact_cache` (`VACUUM` + `PRAGMA optimize`), `quick_check`, `shrink_memory`, and `rebuild_fts`; 24-entry `RenderCache` in `commands/mail.rs`; 120 s tray `schedule_idle_trim` in `window.rs`; instant `imap_reconnect` wakeup on wake/network restore.
+  - *Wave 2 (UI/UX & Demo Mock)*: Adaptive 2-line split-pane `ThreadList` rows (`< 680 px`) with floating gradient `HoverTray`; Compose `RecipientChips` pills with debounced autocomplete + idle chunk preload & dismissible `ErrorBoundary`/`Suspense` fallback; Reader `Unsubscribe` header line spacing & resolved label chips; sticky `SettingsPanel` category tabs + Cache maintenance controls; search pill single focus ring, grouped `ShortcutsHelp`, dark-mode plain-text & inline `System-Diagram.svg` mock fixes.
+  - *Wave 3 (Features & Multi-Account)*: `create_label` Rust command (`POST /labels` + `Store::upsert_label` + IPC capability allowlist) & `LabelPicker` modal (`l`); Archive in user labels + Trash/Spam recovery (`Move to Inbox` / `Not spam`); bulk triage in `SelectionToolbar` (`Archive`, `Star`, `Trash`); multi-message conversation folding (`Expand all` / `Collapse all`) in `Reader`; `Ctrl+0..9` account switching and unified inbox account color stripes.
+  - *Wave 4 (Modularization & Docs)*: Split `store/mod.rs` into `accounts.rs`, `labels.rs`, `maintenance.rs`, `messages.rs`, `tests.rs`; extracted `build-palette.ts`, `use-selection.ts`, `use-compose.ts`, `use-thread-actions.ts` from `App.tsx`; updated `STATUS.md`, `PLAN.md`, and wrote ADR 0029.
 
 - **2026-10-22 (reading layout, working tree):** Make the existing layout
   preference easy to find at the top of Settings, with explicit Side pane,

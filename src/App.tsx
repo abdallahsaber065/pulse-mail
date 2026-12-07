@@ -1,19 +1,22 @@
-import { batch, createEffect, createMemo, createResource, createSignal, lazy, on, onCleanup, onMount, Show, Suspense } from "solid-js";
+import { batch, createEffect, createMemo, createResource, createSignal, ErrorBoundary, lazy, on, onCleanup, onMount, Show, Suspense } from "solid-js";
 import TopBar from "./components/TopBar";
 import Sidebar from "./components/Sidebar";
-import ThreadList, { type RowActions } from "./components/ThreadList";
+import ThreadList from "./components/ThreadList";
 import SelectionToolbar from "./components/SelectionToolbar";
 import { loadRows } from "./lib/paging";
-import { emptySelection, selectAll, toggleSelected, isSelected, selectedCount, threadKey, type ThreadKey } from "./lib/selection";
 import Reader from "./components/Reader";
 import { InboxTabs, CATEGORY_TABS } from "./components/InboxTabs";
 import Onboarding from "./components/Onboarding";
 import ShortcutsHelp from "./components/ShortcutsHelp";
 import CommandPalette from "./components/CommandPalette";
-import { draftFrom, draftFromMessage, emptyDraft, withSignature, hasContent, parseMailto } from "./lib/compose";
-import type { Command } from "./lib/palette";
-import { theme } from "./lib/theme";
+import LabelPicker from "./components/LabelPicker";
+import { emptyDraft, parseMailto } from "./lib/compose";
+import { buildPaletteCommands } from "./lib/build-palette";
+import { createComposeController } from "./lib/use-compose";
+import { createSelectionController, type SelectionOverride } from "./lib/use-selection";
+import { createThreadActions, type ThreadActionRef } from "./lib/use-thread-actions";
 import SettingsPanel from "./components/SettingsPanel";
+import UpdateDialog from "./components/UpdateDialog";
 import { TopProgress } from "./components/SyncIndicator";
 import { snack, SnackbarHost } from "./components/Snackbar";
 import { confirmDialog, DialogHost } from "./components/ui/dialog";
@@ -23,14 +26,14 @@ import { DEMO, DEMO_COMPOSE } from "./lib/mock";
 import DemoToast from "./components/DemoToast";
 import { labelName } from "./lib/format";
 import { checkLink } from "./lib/links";
-import { combineSync, windowLabel } from "./lib/accounts";
+import { accountColor, combineSync, windowLabel } from "./lib/accounts";
 import { installShortcuts } from "./lib/shortcuts";
 import { effectivePane, prefs as uiPrefs } from "./lib/prefs";
+import { theme } from "./lib/theme";
 import { mergeResults, needsServer, searchReady, serverSearchable } from "./lib/search";
 import type {
-  Draft,
-  SendResult,
   Account,
+  ActionFailure,
   Activity,
   Attachment,
   Category,
@@ -42,9 +45,10 @@ import type {
   SyncStatus,
   SyncWindow,
   ThreadRow,
+  UpdateState,
 } from "./lib/types";
 
-type ThreadRef = Pick<ThreadRow, "threadId" | "unread" | "starred" | "important"> & { accountId: number | null };
+type ThreadRef = ThreadActionRef;
 
 const VIEW_KEY = "pm.accountView";
 // Keep TipTap/ProseMirror out of the inbox startup path.
@@ -56,17 +60,6 @@ function demoLabel(params: URLSearchParams | null): string {
   if (/^clients$/i.test(v)) return "Label_1";
   if (/^receipts$/i.test(v)) return "Label_2";
   return v;
-}
-
-/** Optimistic per-thread state shown until the next reload confirms it. */
-interface Override {
-  unread?: boolean;
-  starred?: boolean;
-  important?: boolean;
-  category?: Category;
-  removed?: boolean;
-  removedFromCategory?: string;
-  removedFromLabel?: string;
 }
 
 export default function App() {
@@ -101,16 +94,10 @@ export default function App() {
   const [help, setHelp] = createSignal(false);
   const [settings, setSettings] = createSignal(false);
   const [palette, setPalette] = createSignal(false);
-  const [compose, setCompose] = createSignal<{
-    key: number;
-    title: string;
-    initial: Draft;
-    accountId: number | null;
-    canPick: boolean;
-    startMaximized?: boolean;
-  } | null>(null);
+  const [updateState, setUpdateState] = createSignal<UpdateState | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = createSignal(false);
   const [tick, setTick] = createSignal(0); // bump to reload after "mail-updated"
-  const [overrides, setOverrides] = createSignal<Record<string, Override>>({});
+  const [overrides, setOverrides] = createSignal<Record<string, SelectionOverride>>({});
   const [msgs, setMsgs] = createSignal<Message[]>([]);
   const [msgLoading, setMsgLoading] = createSignal(false);
   /** Which thread `msgs` belongs to; the reader must never show another thread's mail. */
@@ -140,6 +127,10 @@ export default function App() {
       };
     });
   });
+  const accountColors = createMemo<Record<number, string> | undefined>(() => {
+    if (accounts().length <= 1 || accountView() != null) return undefined;
+    return Object.fromEntries(accounts().map((a) => [a.id, accountColor(a)]));
+  });
   const sync = createMemo(() => combineSync(accounts().map((a) => a.sync)));
   const signedIn = createMemo(() => (status()?.accounts.length ?? 0) > 0);
   // Forget a view of an account that was removed.
@@ -154,6 +145,7 @@ export default function App() {
     else localStorage.setItem(VIEW_KEY, String(v));
   });
   const inInbox = () => label() === "INBOX" && !searchQ();
+  const inUserLabel = () => label().startsWith("Label_") && !searchQ();
   // Gmail inbox tabs: on when the viewed account (or any, in All inboxes) wants them.
   const [category, setCategory] = createSignal<Category | null>(null);
   const tabsOn = createMemo(() => {
@@ -162,7 +154,7 @@ export default function App() {
     const list = status()?.accounts ?? [];
     return list.some((a) => (v == null || a.id === v) && a.categoryTabs !== false);
   });
-  const [categoryCounts] = createResource(
+  const [categoryCounts, { refetch: refetchCategoryCounts }] = createResource(
     () => (signedIn() && tabsOn() ? `${tick()}|${accountView() ?? ""}` : false),
     () => api.categoryCounts(accountView()),
     { initialValue: [] },
@@ -188,7 +180,7 @@ export default function App() {
     if (viewCache.size > 8) viewCache.delete(viewCache.keys().next().value!);
   };
   const viewKeyNow = () => `${label()}|${searchQ()}|${accountView() ?? ""}|${tabsOn() && category() ? category()! : ""}`;
-  const [threads] = createResource(
+  const [threads, { refetch: refetchThreads }] = createResource(
     () =>
       signedIn()
         ? `${label()}|${searchQ()}|${tick()}|${limit()}|${accountView() ?? ""}|${tabsOn() && category() ? category()! : ""}`
@@ -290,131 +282,48 @@ export default function App() {
           : t;
       });
   });
-  const [selection, setSelection] = createSignal(emptySelection());
-  const [members, setMembers] = createSignal<ReadonlySet<string>>(new Set());
-  const [selectingAll, setSelectingAll] = createSignal(false);
-  const [bulkBusy, setBulkBusy] = createSignal(false);
-  const [bulkProgress, setBulkProgress] = createSignal("");
-  let selectionEpoch = 0;
-  let stopBulk = false;
-  const selectionCount = () => selectedCount(selection());
-  // Keyed on the debounced query: typing shouldn't clear the selection or
-  // reset the scroll — only an executed view change should.
-  const selectionScope = createMemo(() => JSON.stringify([accountView(), label(), tabsOn() ? category() : null, searchQ()]));
-  const selectionReady = () =>
-    !threads.loading &&
-    query().trim() === debounced().trim() &&
-    (!searching() || !needsServer(searchQ()) || serverState() === "done" || serverState() === "error");
-  createEffect(on(selectionScope, () => {
-    selectionEpoch++;
-    stopBulk = true;
-    setSelection(emptySelection());
-    setMembers(new Set<string>());
-    setSelectingAll(false);
-    setSelected(null);
-  }, { defer: true }));
-  const selectionKey = (key: string): ThreadKey => {
-    const at = key.indexOf(":");
-    return { accountId: Number(key.slice(0, at)), threadId: key.slice(at + 1) };
-  };
-  const checkAll = async () => {
-    if (!selectionReady() || selectingAll() || bulkBusy()) return;
-    const epoch = ++selectionEpoch;
-    setSelectingAll(true);
-    try {
-      // Unsupported local operators select exactly the loaded Gmail results.
-      const source = searching() && needsServer(searchQ())
-        ? { kind: "threads" as const, threads: rows().map(({ accountId, threadId }) => ({ accountId, threadId })) }
-        : { kind: "view" as const, accountId: accountView(), labelId: label(), category: tabsOn() ? category() : null, query: searchQ() };
-      const all = await api.createSelection(source);
-      if (epoch !== selectionEpoch) return;
-      setSelection(selectAll(all));
-    } catch (e) {
-      if (epoch === selectionEpoch) snack((e as Error).message);
-    } finally {
-      if (epoch === selectionEpoch) setSelectingAll(false);
-    }
-  };
-  // Ask about just the loaded keys; never transfer an entire mailbox to the UI.
-  const allSelection = createMemo(() => selection().all);
-  createEffect(() => {
-    const all = allSelection();
-    const keys = rows().map(({ accountId, threadId }) => ({ accountId, threadId }));
-    if (!all) return;
-    let live = true;
-    onCleanup(() => { live = false; });
-    const pages: Promise<ThreadKey[]>[] = [];
-    for (let i = 0; i < keys.length; i += 5000) pages.push(api.selectionMembers(all.id, keys.slice(i, i + 5000)));
-    void Promise.all(pages).then((found) => {
-      if (live) setMembers(new Set(found.flat().map(threadKey)));
-    }, () => { if (live) setMembers(new Set<string>()); });
+  // Overrides whose server call finished are dropped on the next reload.
+  const settled = new Set<string>();
+  const {
+    selection,
+    selectingAll,
+    bulkBusy,
+    bulkProgress,
+    selectionCount,
+    selectionScope,
+    selectionReady,
+    checked,
+    checkThread,
+    checkAll,
+    clearSelection,
+    markSelected,
+    bulkArchive,
+    bulkStar,
+    bulkTrash,
+    stopBulkAction,
+  } = createSelectionController({
+    rows,
+    selected,
+    setSelected,
+    accountView,
+    label,
+    labels,
+    inUserLabel,
+    tabsOn,
+    category,
+    query,
+    debounced,
+    searchQ,
+    searching,
+    threadsLoading: () => threads.loading,
+    serverState,
+    setOverrides,
+    settled,
+    bumpTick: () => setTick((n) => n + 1),
+    refetchLabels: () => void refetchLabels(),
+    refetchStatus: () => void refetchStatus(),
   });
-  const checked = (t: ThreadRow) => isSelected(selection(), threadKey(t), members().has(threadKey(t)));
-  const checkThread = (t: ThreadRow) => {
-    if (bulkBusy() || selectingAll() || !selectionReady()) return;
-    if (selection().all && !members().has(threadKey(t))) return;
-    setSelection((s) => toggleSelected(s, threadKey(t)));
-  };
-  const clearSelection = () => { selectionEpoch++; setSelection(emptySelection()); setMembers(new Set<string>()); };
-  const markSelected = async (targetRead: boolean) => {
-    if (bulkBusy() || !selectionCount() || !selectionReady()) return;
-    const chosen = selection();
-    stopBulk = false;
-    setBulkBusy(true);
-    setBulkProgress(`Marking selected conversations as ${targetRead ? "read" : "unread"}…`);
 
-    // 1. Instant optimistic update: update all visible matching rows immediately in 0ms!
-    const visibleChosen = rows().filter((t) => checked(t));
-    const toChange = visibleChosen.filter((t) => (targetRead ? t.unread : !t.unread));
-    const optimistic: Record<string, Override> = {};
-    for (const t of visibleChosen) {
-      optimistic[t.threadId] = { unread: !targetRead };
-    }
-    setOverrides((o) => ({ ...o, ...optimistic }));
-
-    let changed = 0;
-    let failed = 0;
-    try {
-      // Bulk folder sweep when the all-selection covers rows that aren't
-      // loaded (page-size independent; one page is 50 rows).
-      if (chosen.all && toChange.length === 0 && chosen.all.total > visibleChosen.length && targetRead) {
-        // Bulk folder selection with hundreds of unloaded items
-        const all = chosen.all;
-        const excluded = [...chosen.exceptions].map(selectionKey);
-        let offset = 0;
-        while (!stopBulk && offset < all.total) {
-          const result = await api.markSelectionRead(all.id, offset, offset === 0 ? excluded : []);
-          offset = result.nextOffset;
-          changed += result.changed;
-          failed += result.failed;
-          if (result.error || result.done) break;
-        }
-      } else {
-        // Fast targeted one-shot update of the threads that actually need changing
-        const targets = toChange.length > 0 ? toChange : visibleChosen;
-        const add = targetRead ? [] : ["UNREAD"];
-        const remove = targetRead ? ["UNREAD"] : [];
-        await Promise.all(
-          targets.map((t) =>
-            api.modifyThread(t.threadId, add, remove, t.accountId).then(
-              () => { changed++; settled.add(t.threadId); },
-              () => { failed++; }
-            )
-          )
-        );
-      }
-      clearSelection();
-      snack(`${changed > 0 ? changed.toLocaleString() : "Selected conversations"} marked as ${targetRead ? "read" : "unread"}`);
-    } catch (e) {
-      failed++;
-      snack((e as Error).message);
-    } finally {
-      setBulkBusy(false);
-      setTick((n) => n + 1);
-      void refetchLabels();
-      void refetchStatus();
-    }
-  };
   const messages = createMemo(() => {
     // Nothing foreign can ever reach the reader, even mid-flight.
     if (msgsThread() !== selected()) return [];
@@ -431,6 +340,13 @@ export default function App() {
               ? (labelIds.includes("IMPORTANT") ? labelIds : [...labelIds, "IMPORTANT"])
               : labelIds.filter((l) => l !== "IMPORTANT");
           }
+          if (x.addedLabels?.length) {
+            for (const al of x.addedLabels) if (!labelIds.includes(al)) labelIds = [...labelIds, al];
+          }
+          if (x.removedLabels?.length) {
+            const rem = new Set(x.removedLabels);
+            labelIds = labelIds.filter((l) => !rem.has(l));
+          }
           return {
             ...m,
             unread: x.unread ?? m.unread,
@@ -441,8 +357,6 @@ export default function App() {
       : msgs();
   });
 
-  // Overrides whose server call finished are dropped on the next reload.
-  const settled = new Set<string>();
   createEffect(
     on(threads, () => {
       if (settled.size === 0) return;
@@ -609,71 +523,23 @@ export default function App() {
 
   /** Link clicked inside an email: phishing check, then the system browser. */
   // ---- Compose: one docked window at a time; drafts autosave to Gmail.
-  let composeKey = 0;
-  const defaultAccount = () => accountView() ?? selectedAccount() ?? accounts()[0]?.id ?? null;
-  const openCompose = (initial: Draft, title: string, accountId: number | null, canPick: boolean) => {
-    if (compose()) {
-      snack("Finish or close the message you're writing first.");
-      return;
-    }
-    setCompose({ key: ++composeKey, title, initial, accountId, canPick });
-  };
-  const signed = (d: Draft, acct: number | null) =>
-    withSignature(d, (accounts().find((a) => a.id === acct) ?? accounts()[0])?.signature ?? "");
-  const newMessage = (initial: Draft = emptyDraft()) => openCompose(signed(initial, defaultAccount()), "New message", defaultAccount(), true);
-  const answer = async (m: Message, mode: "reply" | "reply_all" | "forward") => {
-    if (compose()) return snack("Finish or close the message you're writing first.");
-    const acct = selectedAccount();
-    try {
-      const init = await api.composeContext(m.id, mode, acct);
-      openCompose(signed(draftFrom(init, mode), acct), mode === "forward" ? "Forward" : mode === "reply_all" ? "Reply all" : "Reply", acct, false);
-    } catch (e) {
-      snack((e as Error).message);
-    }
-  };
-  const sends = new Map<number, { draft: Draft; accountId: number | null; title: string }>();
-  const sendDraft = async (d: Draft, accountId: number | null) => {
-    const c = compose();
-    setCompose(null);
-    try {
-      const s = await api.sendMessage(d, accountId);
-      const kept = { draft: { ...d, draftId: s.draftId }, accountId, title: c?.title ?? "New message" };
-      sends.set(s.sendId, kept);
-      if (s.delaySecs > 0)
-        snack(`Sending in ${s.delaySecs}s…`, {
-          duration: s.delaySecs * 1000,
-          action: {
-            label: "Undo",
-            run: () =>
-              void api.cancelSend(s.sendId).then((undone) => {
-                if (!undone) return snack("Already sent");
-                sends.delete(s.sendId);
-                setCompose({ key: ++composeKey, title: kept.title, initial: kept.draft, accountId, canPick: false });
-                snack("Sending undone");
-              }),
-          },
-        });
-      else snack("Sending…");
-    } catch (e) {
-      setCompose({ key: ++composeKey, title: c?.title ?? "New message", initial: d, accountId, canPick: c?.canPick ?? false });
-      snack((e as Error).message);
-    }
-  };
-  const closeCompose = (_d: Draft, _a: number | null, saved: boolean) => {
-    setCompose(null);
-    if (saved) snack("Saved to Drafts");
-  };
-  const discardCompose = async (d: Draft, accountId: number | null) => {
-    setCompose(null);
-    if (d.draftId) {
-      try {
-        await api.deleteDraft(d.draftId, accountId);
-      } catch (e) {
-        return snack((e as Error).message);
-      }
-    }
-    if (d.draftId || hasContent(d)) snack("Draft discarded");
-  };
+  const {
+    compose,
+    setCompose,
+    openCompose,
+    newMessage,
+    answer,
+    editDraftMessage,
+    sendDraft,
+    closeCompose,
+    discardCompose,
+    quickSend,
+    handleSendResult,
+  } = createComposeController({
+    accounts,
+    accountView,
+    selectedAccount,
+  });
 
   const openLink = async (href: string, text: string) => {
     const mail = parseMailto(href);
@@ -724,94 +590,136 @@ export default function App() {
     }
   };
 
-  const copyCode = async (code: string) => {
-    try {
-      await api.copyText(code, true);
-      snack(`Code ${code} copied to clipboard`);
-    } catch {
-      snack("Couldn't copy the code");
+  /** Quietly warm local thread cache + Rust RenderCache on hover/cursor focus. */
+  const prefetched = new Set<string>();
+  const prefetchThread = (t: ThreadRow | undefined) => {
+    if (!t || !signedIn()) return;
+    const key = `${t.accountId}:${t.threadId}`;
+    if (prefetched.has(key) && threadCache.has(t.threadId)) return;
+    prefetched.add(key);
+    if (prefetched.size > 32) prefetched.delete(prefetched.values().next().value!);
+    void api
+      .thread(t.threadId, t.accountId)
+      .then((list) => {
+        if (!list.length) return;
+        if (!threadCache.has(t.threadId)) rememberThread(t.threadId, list);
+        const latest = list[list.length - 1];
+        if (latest?.bodyLoaded) {
+          void api.renderMessage(latest.id, theme.isDark(), false, t.accountId).catch(() => {});
+        }
+      })
+      .catch(() => {
+        prefetched.delete(key);
+      });
+  };
+
+  /** Split-pane triage auto-advance: move smoothly to the next/previous row on Archive/Trash/Spam/Restore. */
+  const advanceAfterRemove = (threadId: string) => {
+    if (layout() === "full") {
+      setSelected(null);
+      return;
     }
+    const list = rows();
+    const idx = list.findIndex((r) => r.threadId === threadId);
+    const next = idx >= 0 ? (list[idx + 1] ?? list[idx - 1] ?? null) : null;
+    if (!next) {
+      setSelected(null);
+      return;
+    }
+    const nextIdx = idx >= 0 && list[idx + 1] ? idx : Math.max(0, idx - 1);
+    setCursor(nextIdx);
+    batch(() => {
+      setSelectedAccount(next.accountId);
+      setSelected(next.threadId);
+    });
+    if (next.unread) setRead(next, true, true);
   };
 
   // ---- Thread actions (optimistic, with rollback) ----
-  const modify = async (t: ThreadRef, change: Override, add: string[], remove: string[]) => {
-    const threadId = t.threadId;
-    const prev = overrides()[threadId];
-    setOverrides((o) => ({ ...o, [threadId]: { ...o[threadId], ...change } }));
+  const {
+    activeUserLabelName,
+    archive,
+    restoreToInbox,
+    notSpam,
+    trash,
+    markSpam,
+    toggleImportant,
+    setRead,
+    toggleStar,
+    moveToTab,
+    labelModal,
+    setLabelModal,
+    openLabelPicker,
+    toggleThreadLabel,
+    createAndRefreshLabel,
+    actions,
+  } = createThreadActions({
+    selected,
+    setSelected,
+    advanceAfterRemove,
+    accountView,
+    label,
+    labels,
+    inInbox,
+    inUserLabel,
+    category,
+    msgsThread,
+    messages,
+    overrides,
+    setOverrides,
+    settled,
+    refetchLabels: () => void refetchLabels(),
+  });
+
+  /** Copy a verification code and, when `otp_mark_read` is enabled, mark the
+   * unread verification thread as read immediately with a one-click Undo. */
+  const copyCode = async (code: string, target?: ThreadRef | null, msg?: Message | null) => {
     try {
-      await api.modifyThread(threadId, add, remove, t.accountId);
-      settled.add(threadId);
-      return true;
-    } catch (e) {
-      setOverrides((o) => {
-        const n = { ...o };
-        if (prev) n[threadId] = prev;
-        else delete n[threadId];
-        return n;
+      await api.copyText(code, true);
+    } catch {
+      snack("Couldn't copy the code");
+      return;
+    }
+    // Positive sender feedback when copying directly from the list/context menu.
+    if (!msg && target && "fromEmail" in target && typeof (target as ThreadRow).fromEmail === "string" && target.accountId != null) {
+      void api.otpFeedback(target.accountId, (target as ThreadRow).fromEmail, true, null).catch(() => {});
+    }
+    const markReadPref = (prefs()?.otp_mark_read ?? "1") !== "0";
+    const resolvedTarget: ThreadRef | null =
+      target ??
+      (msg
+        ? {
+            threadId: msg.threadId,
+            accountId: selectedAccount(),
+            unread: msg.unread,
+            starred: msg.starred,
+            important: msg.labelIds.includes("IMPORTANT"),
+          }
+        : null);
+    if (markReadPref && resolvedTarget?.unread) {
+      setRead(resolvedTarget, true, true);
+      snack(`Code ${code} copied · marked as read`, {
+        action: { label: "Undo", run: () => setRead(resolvedTarget, false, true) },
       });
-      snack((e as Error).message);
-      return false;
+    } else {
+      snack(`Code ${code} copied to clipboard`);
     }
   };
 
-  const archive = (t: ThreadRef) => {
-    if (selected() === t.threadId) setSelected(null);
-    void modify(t, { removedFromLabel: "INBOX" }, [], ["INBOX"]).then((ok) => {
-      if (ok)
-        snack("Conversation archived", {
-          action: { label: "Undo", run: () => void modify(t, { removedFromLabel: undefined }, ["INBOX"], []) },
-        });
-    });
-  };
-  const trash = (t: ThreadRef) => {
-    if (selected() === t.threadId) setSelected(null);
-    void modify(t, { removedFromLabel: "INBOX", removed: true }, ["TRASH"], ["INBOX"]).then((ok) => {
-      if (ok)
-        snack("Conversation moved to trash", {
-          action: { label: "Undo", run: () => void modify(t, { removed: false }, ["INBOX"], ["TRASH"]) },
-        });
-    });
-  };
-  const markSpam = (t: ThreadRef) => {
-    if (selected() === t.threadId) setSelected(null);
-    void modify(t, { removedFromLabel: "INBOX", removed: true }, ["SPAM"], ["INBOX"]).then((ok) => {
-      if (ok)
-        snack("Marked as spam", {
-          action: { label: "Undo", run: () => void modify(t, { removed: false }, ["INBOX"], ["SPAM"]) },
-        });
-    });
-  };
-  const toggleImportant = (t: ThreadRef) => {
-    const next = !t.important;
-    void modify(t, { important: next }, next ? ["IMPORTANT"] : [], next ? [] : ["IMPORTANT"]).then((ok) => {
-      if (ok) snack(next ? "Marked as important" : "Marked as not important");
-    });
-  };
-  /** `quiet`: an implicit read-on-open (row click, toast, deep link) — no snackbar. */
-  const setRead = (t: ThreadRef, read: boolean, quiet = false) => {
-    if (!read && selected() === t.threadId) setSelected(null); // Gmail closes on "mark unread"
-    void modify(t, { unread: !read }, read ? [] : ["UNREAD"], read ? ["UNREAD"] : []).then((ok) => {
-      if (ok && !quiet) snack(read ? "Marked as read" : "Marked as unread");
-    });
-  };
-  const toggleStar = (t: ThreadRef) => {
-    const next = !t.starred;
-    void modify(t, { starred: next }, next ? ["STARRED"] : [], next ? [] : ["STARRED"]).then((ok) => {
-      if (ok) snack(next ? "Starred conversation" : "Removed star");
-    });
+  const openSignInLink = (href: string, msg: Message) => {
+    void openLink(href, "Sign-in link");
+    if ((prefs()?.otp_mark_read ?? "1") !== "0") {
+      const t = current() ?? {
+        threadId: msg.threadId,
+        accountId: selectedAccount(),
+        unread: msg.unread,
+        starred: msg.starred,
+        important: msg.labelIds.includes("IMPORTANT"),
+      };
+      if (t.unread) setRead(t, true, true);
+    }
   };
 
-  const actions: RowActions = {
-    get archive() {
-      return inInbox() ? archive : undefined;
-    },
-    trash,
-    markSpam,
-    toggleRead: (t) => setRead(t, t.unread),
-    toggleStar,
-    toggleImportant,
-    moveToCategory: (t, c) => void moveToTab(t, c),
-  };
   /** The open thread, else the row under the keyboard cursor. */
   const current = (): ThreadRef | undefined => {
     const id = selected();
@@ -828,10 +736,6 @@ export default function App() {
           important: m.some((x) => x.labelIds.includes("IMPORTANT")),
         }
       : undefined;
-  };
-
-  const editDraftMessage = (m: Message, accountId: number | null) => {
-    openCompose(draftFromMessage(m), "Edit draft", accountId, false);
   };
 
   const openThread = async (t: ThreadRow, index: number) => {
@@ -886,61 +790,6 @@ export default function App() {
     markOpenedRead(t.threadId, t.accountId);
   };
 
-  // Move a thread to another Gmail inbox tab (CATEGORY_* labels).
-  const moveToTab = async (t: ThreadRef, c: Category) => {
-    const others = CATEGORY_TABS.map((x) => x.id).filter((x) => x !== c);
-    const prev = overrides()[t.threadId];
-    const sourceCategory = category();
-    // Real-time optimistic removal from the current category view and update category metadata
-    setOverrides((o) => ({
-      ...o,
-      [t.threadId]: {
-        ...o[t.threadId],
-        removedFromCategory: sourceCategory ?? undefined,
-        category: c,
-      },
-    }));
-    // Note: Do NOT close reader when moving categories; keep reading uninterrupted
-    try {
-      await api.modifyThread(t.threadId, [c], others, t.accountId);
-      settled.add(t.threadId);
-      snack(`Moved to ${CATEGORY_TABS.find((x) => x.id === c)?.name ?? "tab"}`, {
-        action: {
-          label: "Undo",
-          run: () => {
-            setOverrides((o) => {
-              const n = { ...o };
-              if (prev) n[t.threadId] = prev;
-              else delete n[t.threadId];
-              return n;
-            });
-            void api.modifyThread(t.threadId, sourceCategory ? [sourceCategory] : [], [c], t.accountId);
-          },
-        },
-      });
-    } catch (e) {
-      setOverrides((o) => {
-        const n = { ...o };
-        if (prev) n[t.threadId] = prev;
-        else delete n[t.threadId];
-        return n;
-      });
-      snack((e as Error).message);
-    }
-  };
-
-  const quickSend = async (m: Message, text: string, mode: "reply" | "reply_all") => {
-    const acct = selectedAccount();
-    try {
-      const init = await api.composeContext(m.id, mode, acct);
-      const d = signed(draftFrom(init, mode), acct);
-      d.body = text;
-      d.html = `<p>${text.replace(/\n/g, "<br>")}</p>`;
-      await sendDraft(d, acct);
-    } catch (e) {
-      snack((e as Error).message);
-    }
-  };
   const goto = (id: string) =>
     batch(() => {
       setQuery("");
@@ -948,6 +797,72 @@ export default function App() {
       setLabel(id);
       if (id === "INBOX") setCategory(null);
     });
+
+  const applyUpdateState = (next: UpdateState) => {
+    const prev = updateState();
+    setUpdateState(next);
+    if (!next.version) return;
+    const isDismissed = next.dismissedVersion === next.version;
+    if (next.phase === "available" && prev?.phase !== "available" && !isDismissed && !updateModalOpen()) {
+      snack(`Pulse Mail v${next.version} is available`, {
+        duration: 8000,
+        action: { label: "View", run: () => setUpdateModalOpen(true) },
+      });
+    } else if (next.phase === "ready" && prev?.phase !== "ready" && !updateModalOpen()) {
+      snack(`Pulse Mail v${next.version} is ready to install`, {
+        duration: 15000,
+        action: { label: "Restart & install", run: () => void installUpdate() },
+      });
+    }
+  };
+
+  const checkUpdates = async (openModal = false) => {
+    if (openModal) setUpdateModalOpen(true);
+    try {
+      const snap = await api.updateCheck();
+      applyUpdateState(snap);
+      if (snap.phase === "upToDate") {
+        snack(`You're on the latest version (v${snap.currentVersion}).`);
+      }
+    } catch (e) {
+      snack((e as Error).message);
+    }
+  };
+
+  const downloadUpdate = async () => {
+    try {
+      const snap = await api.updateDownload();
+      applyUpdateState(snap);
+    } catch (e) {
+      snack((e as Error).message);
+    }
+  };
+
+  const installUpdate = async () => {
+    try {
+      await api.updateInstall();
+      if (isDemo) {
+        await refetchStatus();
+        setUpdateModalOpen(false);
+        const s = await api.updateStatus();
+        setUpdateState(s);
+        snack(`Updated to Pulse Mail v${s.currentVersion} (demo)`);
+      }
+    } catch (e) {
+      snack((e as Error).message);
+    }
+  };
+
+  const dismissUpdate = async () => {
+    const ver = updateState()?.version;
+    if (!ver) return;
+    try {
+      const snap = await api.updateDismiss(ver);
+      setUpdateState(snap);
+    } catch {
+      // Ignore dismiss failure
+    }
+  };
 
   onMount(() => {
     if (!isDemo || !urlParams?.has("toast")) return;
@@ -977,26 +892,56 @@ export default function App() {
       markOpenedRead(initThread, 1);
     }
     if (isDemo && urlParams?.has("compose")) {
-      setCompose({
-        key: ++composeKey,
-        title: "New message",
-        initial: { ...emptyDraft(), ...DEMO_COMPOSE, attachments: [...DEMO_COMPOSE.attachments] },
-        accountId: 1,
-        canPick: true,
-        startMaximized: urlParams.get("compose") === "max",
-      });
+      openCompose(
+        { ...emptyDraft(), ...DEMO_COMPOSE, attachments: [...DEMO_COMPOSE.attachments] },
+        "New message",
+        1,
+        true,
+        urlParams.get("compose") === "max",
+      );
     }
     if (isDemo && urlParams?.has("settings")) {
       setSettings(true);
     }
+    const idlePreload = window.requestIdleCallback?.(() => void import("./components/Compose")) ?? window.setTimeout(() => void import("./components/Compose"), 800);
+    onCleanup(() => {
+      if (typeof window.cancelIdleCallback === "function" && typeof idlePreload === "number") {
+        window.cancelIdleCallback(idlePreload);
+      } else {
+        window.clearTimeout(idlePreload);
+      }
+    });
+    // Hydrate current updater state (keeps update pill & dialog accurate when reopening from tray).
+    void api.updateStatus().then((s) => setUpdateState(s), () => {});
     // Register cleanups synchronously (inside the owner), then do async work.
     let disposed = false;
     let unlisteners: (() => void)[] = [];
     let mailTimer: ReturnType<typeof setTimeout> | undefined;
+    let countsTimer: ReturnType<typeof setTimeout> | undefined;
     void Promise.all([
       onEvent<null>("mail-updated", () => {
         clearTimeout(mailTimer);
         mailTimer = setTimeout(() => setTick((n) => n + 1), 350);
+      }),
+      // Local label/read changes only refresh counts + list without reloading the open Reader.
+      onEvent<null>("counts-updated", () => {
+        clearTimeout(countsTimer);
+        countsTimer = setTimeout(() => {
+          void refetchLabels();
+          if (tabsOn()) void refetchCategoryCounts();
+          void refetchThreads();
+        }, 250);
+      }),
+      onEvent<ActionFailure>("action-failed", (fail) => {
+        if (fail.threadIds.length) {
+          setOverrides((o) => {
+            const n = { ...o };
+            for (const id of fail.threadIds) delete n[id];
+            return n;
+          });
+        }
+        snack(fail.message || "Couldn't save that change to Gmail. Reverted.", { duration: 6000 });
+        setTick((n) => n + 1);
       }),
       onEvent<boolean>("window-visibility", (vis) => setHidden(!vis)),
       onEvent<null>("accounts-changed", () => void refetchStatus()),
@@ -1005,34 +950,19 @@ export default function App() {
         // A status for an account we don't know yet (just added): reload.
         if (status() && !status()!.accounts.some((a) => a.id === s.accountId)) void refetchStatus();
       }),
-      onEvent<SendResult>("send-result", (r) => {
-        const kept = sends.get(r.sendId);
-        sends.delete(r.sendId);
-        if (r.status === "sent") snack("Message sent");
-        else
-          snack(`Couldn't send. ${r.message ?? ""} It's saved in Drafts.`, {
-            action: kept ? { label: "Open", run: () => openCompose(kept.draft, kept.title, kept.accountId, false) } : undefined,
-          });
-      }),
+      onEvent<import("./lib/types").SendResult>("send-result", handleSendResult),
       onEvent<Activity>("sync-activity", (a) => setActivity((xs) => [...xs.slice(-59), a])),
       onEvent<OpenTarget>("open-thread", (t) => {
         void api.takePendingOpen();
         openTarget(t);
       }),
-      onEvent<{ version: string }>("update-available", (u) => {
-        snack(`Pulse Mail ${u.version} is available`, {
-          duration: 8000,
-          action: { label: "Install", run: () => void api.updateInstall().catch((e: Error) => snack(e.message)) },
-        });
-      }),
-      onEvent<{ version: string }>("update-downloading", () => {
-        snack("Downloading the update in the background…", { duration: 4000 });
-      }),
-      onEvent<{ version: string }>("update-ready", (u) => {
-        snack(`Update to ${u.version} downloaded — restart to install`, {
-          duration: 15000,
-          action: { label: "Restart", run: () => void api.updateInstall().catch((e: Error) => snack(e.message)) },
-        });
+      onEvent<UpdateState>("update-state", (u) => applyUpdateState(u)),
+      onEvent<null>("open-update", () => {
+        setUpdateModalOpen(true);
+        const cur = updateState();
+        if (!cur || cur.phase === "idle" || cur.phase === "upToDate" || cur.phase === "error") {
+          void checkUpdates(true);
+        }
       }),
     ]).then((u) => {
       if (disposed) u.forEach((f) => f());
@@ -1045,9 +975,12 @@ export default function App() {
     const goOffline = () => setOnline(false);
     window.addEventListener("online", goOnline);
     window.addEventListener("offline", goOffline);
+    let stepTimer: ReturnType<typeof setTimeout> | undefined;
     onCleanup(() => {
       disposed = true;
       clearTimeout(mailTimer);
+      clearTimeout(countsTimer);
+      clearTimeout(stepTimer);
       unlisteners.forEach((u) => u());
       window.removeEventListener("online", goOnline);
       window.removeEventListener("offline", goOffline);
@@ -1055,16 +988,33 @@ export default function App() {
     void api.takePendingOpen().catch(() => null).then(openTarget);
 
     const step = (d: number) => {
-      const i = Math.min(Math.max(cursor() + d, 0), Math.max(0, rows().length - 1));
+      const list = rows();
+      if (list.length === 0) return;
+      const i = Math.min(Math.max(cursor() + d, 0), list.length - 1);
       setCursor(i);
-      if (selected() && layout() === "full" && rows()[i] && rows()[i].threadId !== selected()) openThread(rows()[i], i);
+      const target = list[i];
+      if (!target) return;
+      prefetchThread(target);
+      if (selected() && target.threadId !== selected()) {
+        clearTimeout(stepTimer);
+        if (layout() === "full") {
+          void openThread(target, i);
+        } else {
+          // Smoothly open focused row in split-pane after a brief debounce so rapid j/k never janks the reader.
+          stepTimer = setTimeout(() => {
+            if (cursor() === i && selected() && rows()[i]?.threadId === target.threadId) {
+              void openThread(target, i);
+            }
+          }, 70);
+        }
+      }
     };
     const withCurrent = (f: (t: ThreadRef) => void) => () => {
       const t = current();
       if (t) f(t);
     };
     const remove = installShortcuts({
-      // In full-page reading, j/k open the next/previous conversation (Gmail).
+      // In split or full-page reading, j/k smoothly move to the next/previous conversation.
       next: () => step(1),
       prev: () => step(-1),
       open: () => {
@@ -1075,8 +1025,13 @@ export default function App() {
       focusSearch: () => searchInput?.focus(),
       goto,
       copyCode: () => {
-        const code = [...messages()].reverse().find((m) => m.otpCode)?.otpCode ?? rows()[cursor()]?.otpCode;
-        if (code) void copyCode(code);
+        const otpMessage = [...messages()].reverse().find((m) => m.otpCode);
+        if (otpMessage?.otpCode) {
+          void copyCode(otpMessage.otpCode, current(), otpMessage);
+          return;
+        }
+        const focusedRow = rows()[cursor()];
+        if (focusedRow?.otpCode) void copyCode(focusedRow.otpCode, focusedRow);
       },
       compose: () => newMessage(),
       reply: (mode) => {
@@ -1085,10 +1040,31 @@ export default function App() {
       },
       refresh: () => void api.syncNow(),
       toggleHelp: () => setHelp((h) => !h),
-      archive: withCurrent((t) => (inInbox() ? archive(t) : snack("Archive works from the Inbox"))),
+      archive: withCurrent((t) => (inInbox() || inUserLabel() ? archive(t) : snack("Archive works from the Inbox or a label"))),
       trash: withCurrent(trash),
       markSpam: withCurrent(markSpam),
       star: withCurrent(toggleStar),
+      labelPicker: withCurrent((t) => void openLabelPicker(t)),
+      switchAccount: (n) => {
+        const list = accounts();
+        if (list.length === 0) return;
+        if (n === 0) {
+          batch(() => {
+            setAccountView(null);
+            setSelected(null);
+          });
+          snack("Showing all inboxes");
+          return;
+        }
+        const acct = list[n - 1];
+        if (acct) {
+          batch(() => {
+            setAccountView(acct.id);
+            setSelected(null);
+          });
+          snack(`Switched to ${acct.displayName || acct.email}`);
+        }
+      },
       markRead: () => selectionCount() ? void markSelected(true) : withCurrent((t) => setRead(t, true))(),
       markUnread: () => selectionCount() ? void markSelected(false) : withCurrent((t) => setRead(t, false))(),
       settings: () => setSettings(true),
@@ -1187,76 +1163,61 @@ export default function App() {
         title: `No results for "${q}"`,
         hint:
           serverState() === "loading"
-            ? "Searching all of Gmail…"
+            ? isDemo ? "Searching the demo mailbox…" : "Searching all of Gmail…"
             : serverState() === "error"
-              ? "Couldn't reach Gmail, so only mail saved on this PC was searched."
+              ? `Couldn't reach ${isDemo ? "the demo mailbox" : "Gmail"}, so only mail saved on this PC was searched.`
               : serverState() === "idle"
-                ? "Searched the mail saved on this PC. Type at least two characters to also search Gmail."
-                : "Searched Gmail and the mail saved on this PC.",
+                ? `Searched the mail saved on this PC. Type at least two characters to also search ${isDemo ? "the demo mailbox" : "Gmail"}.`
+                : `Searched ${isDemo ? "the demo mailbox" : "Gmail"} and the mail saved on this PC.`,
       };
     if (label() === "INBOX") return { icon: "doneAll", title: "You're all caught up", hint: "New mail shows up here the moment it arrives." };
     const name = labelName(label(), labels().find((l) => l.id === label())?.name ?? label());
     return { icon: "inboxEmpty", title: `Nothing in ${name}`, hint: "Older mail appears here as the download progresses." };
   };
   // Everything the Ctrl+K palette can do, built fresh when it opens.
-  const paletteCommands = (): Command[] => {
-    const cmds: Command[] = [];
-    const t = current();
-    const add = (c: Omit<Command, "id"> & { id?: string }) => cmds.push({ id: c.id ?? `${c.group}:${c.title}`, ...c });
-    if (t) {
-      if (inInbox()) add({ group: "Conversation", title: "Archive", icon: "archive", keys: "e", run: () => archive(t) });
-      add({ group: "Conversation", title: t.starred ? "Remove star" : "Star", icon: "star", keys: "s", run: () => toggleStar(t) });
-      add({ group: "Conversation", title: t.unread ? "Mark as read" : "Mark as unread", icon: t.unread ? "markRead" : "markUnread", keys: t.unread ? "Shift+I" : "Shift+U", run: () => setRead(t, t.unread) });
-      const code = [...messages()].reverse().find((m) => m.otpCode)?.otpCode;
-      if (code) add({ group: "Conversation", title: "Copy verification code", icon: "copy", keys: "Shift+C", words: "otp", run: () => void copyCode(code) });
-      if (selected()) add({ group: "Conversation", title: "Back to list", icon: "back", keys: "u", run: () => setSelected(null) });
-      if (tabsOn())
-        for (const c of CATEGORY_TABS)
-          if (c.id !== category())
-            add({ group: "Conversation", title: `Move to ${c.name}`, icon: c.icon, words: "tab category move", run: () => void moveToTab(t, c.id) });
-    }
-    if (tabsOn()) {
-      add({ group: "Go to", title: "All tab", icon: "allInbox", words: "tab category all inbox", run: () => batch(() => (setCategory(null), setSelected(null))) });
-      for (const c of CATEGORY_TABS)
-        add({ group: "Go to", title: `${c.name} tab`, icon: c.icon, words: "tab category inbox", run: () => batch(() => (setCategory(c.id), setSelected(null))) });
-    }
-    const system: [string, string, IconName][] = [
-      ["INBOX", "Inbox", "inbox"],
-      ["STARRED", "Starred", "star"],
-      ["IMPORTANT", "Important", "important"],
-      ["SENT", "Sent", "send"],
-      ["DRAFT", "Drafts", "draft"],
-      ["SPAM", "Spam", "spam"],
-      ["TRASH", "Trash", "trash"],
-    ];
-    for (const [id, name, icon] of system) add({ group: "Go to", title: name, icon, words: "go open folder", run: () => goto(id) });
-    for (const l of labels())
-      if (l.kind === "user") add({ group: "Go to", title: labelName(l.id, l.name), icon: "label", hint: "Label", words: "label", run: () => goto(l.id) });
-    if (accounts().length > 1) {
-      add({ group: "Accounts", title: "All inboxes", icon: "allInbox", words: "unified switch", run: () => batch(() => (setAccountView(null), setSelected(null))) });
-      for (const a of accounts()) add({ group: "Accounts", title: a.email, icon: "person", hint: a.unread ? `${a.unread} unread` : undefined, words: "switch account", run: () => batch(() => (setAccountView(a.id), setSelected(null))) });
-    }
-    add({ group: "Accounts", title: "Add another account", icon: "add", words: "sign in google", run: () => setOnboarding({ mode: "add" }) });
-    add({ group: "Actions", title: "Compose", icon: "pencil", keys: "c", words: "new write email message", run: () => newMessage() });
-    if (selected() && messages().length) {
-      const last = messages()[messages().length - 1];
-      add({ group: "Conversation", title: "Reply", icon: "reply", keys: "r", run: () => void answer(last, "reply") });
-      add({ group: "Conversation", title: "Reply all", icon: "replyAll", keys: "a", run: () => void answer(last, "reply_all") });
-      add({ group: "Conversation", title: "Forward", icon: "forward", keys: "f", run: () => void answer(last, "forward") });
-    }
-    add({ group: "Actions", title: "Check mail now", icon: "refresh", keys: "Shift+R", words: "sync refresh", run: () => void api.syncNow() });
-    add({ group: "Actions", title: "Search mail", icon: "search", keys: "/", run: () => searchInput?.focus() });
-    add({ group: "Layout", title: "Open emails: side pane", icon: "splitRight", words: "reading pane split right list", run: () => uiPrefs.setPane("right") });
-    add({ group: "Layout", title: "Open emails: below list", icon: "splitBottom", words: "reading pane split bottom", run: () => uiPrefs.setPane("bottom") });
-    add({ group: "Layout", title: "Open emails: full view", icon: "noSplit", words: "reading pane full page no split gmail", run: () => uiPrefs.setPane("full") });
-    add({ group: "Layout", title: collapsed() ? "Expand sidebar" : "Collapse sidebar", icon: "menu", run: () => setCollapsed((c) => !c) });
-    add({ group: "Appearance", title: "Theme: system", icon: "auto", words: "dark light", run: () => theme.set("system") });
-    add({ group: "Appearance", title: "Theme: light", icon: "sun", run: () => theme.set("light") });
-    add({ group: "Appearance", title: "Theme: dark", icon: "moon", run: () => theme.set("dark") });
-    add({ group: "App", title: "Settings", icon: "settings", keys: ",", words: "preferences options", run: () => setSettings(true) });
-    add({ group: "App", title: "Keyboard shortcuts", icon: "keyboard", keys: "?", words: "help", run: () => setHelp(true) });
-    return cmds;
-  };
+  const paletteCommands = () =>
+    buildPaletteCommands({
+      current,
+      selected,
+      messages,
+      label,
+      labels,
+      inInbox,
+      inUserLabel,
+      activeUserLabelName,
+      tabsOn,
+      category,
+      accounts,
+      collapsed,
+      updateState,
+      archive,
+      restoreToInbox,
+      notSpam,
+      openLabelPicker: (t) => void openLabelPicker(t),
+      toggleStar,
+      setRead,
+      copyCode: (c, t) => void copyCode(c, t),
+      setSelected,
+      setCategory,
+      setAccountView,
+      moveToTab: (t, c) => void moveToTab(t, c),
+      goto,
+      setOnboarding,
+      newMessage: () => newMessage(),
+      answer: (m, mode) => void answer(m, mode),
+      syncNow: () => void api.syncNow(),
+      focusSearch: () => searchInput?.focus(),
+      toggleCollapsed: () => setCollapsed((c) => !c),
+      openSettings: () => setSettings(true),
+      openHelp: () => setHelp(true),
+      checkUpdates: () => void checkUpdates(true),
+      downloadUpdate: () => {
+        setUpdateModalOpen(true);
+        void downloadUpdate();
+      },
+      installUpdate: () => void installUpdate(),
+      openUpdateDialog: () => setUpdateModalOpen(true),
+    });
 
   // Reading pane: right / bottom / full page, falling back to full page
   // when the window is too small for the split.
@@ -1365,6 +1326,8 @@ export default function App() {
         online={online()}
         activity={activity()}
         searchRef={(el) => (searchInput = el)}
+        update={updateState()}
+        onOpenUpdate={() => setUpdateModalOpen(true)}
         demo={isDemo && !shotMode}
       />
       <div class="flex min-h-0 flex-1">
@@ -1373,6 +1336,7 @@ export default function App() {
           categoryCounts={categoryCounts()}
           current={label()}
           category={tabsOn() ? category() : null}
+          searching={searching()}
           collapsed={collapsed()}
           onCompose={() => newMessage()}
           onSelect={(id) => {
@@ -1395,11 +1359,15 @@ export default function App() {
               <SelectionToolbar
                 count={selectionCount()} all={!!selection().all && selection().exceptions.size === 0}
                 disabled={!selectionReady()} selecting={selectingAll()} busy={bulkBusy()} progress={bulkProgress()}
+                archiveLabel={inUserLabel() ? `Remove "${activeUserLabelName()}"` : undefined}
                 scope={selection().all
-                  ? searching() && needsServer(searchQ()) ? "Selection covers loaded Gmail results only." : "Selection includes matching mail saved on this PC, including unloaded rows. New arrivals are excluded."
+                  ? searching() && needsServer(searchQ()) ? `Selection covers loaded ${isDemo ? "demo" : "Gmail"} results only.` : "Selection includes matching mail saved on this PC, including unloaded rows. New arrivals are excluded."
                   : "Select all matching conversations saved on this PC, including unloaded rows"}
                 onSelectAll={() => void checkAll()} onClear={clearSelection} onRead={() => void markSelected(true)} onUnread={() => void markSelected(false)}
-                onStop={() => { stopBulk = true; setBulkProgress("Stopping after this batch…"); }}
+                onArchive={inInbox() || inUserLabel() ? () => void bulkArchive() : undefined}
+                onStar={() => void bulkStar()}
+                onTrash={label() !== "TRASH" ? () => void bulkTrash() : undefined}
+                onStop={stopBulkAction}
               />
               <Show when={searching()}>
                 <div class="flex min-h-9 shrink-0 flex-wrap items-center gap-2 border-b border-divider px-4 py-1 text-xs text-muted" role="status">
@@ -1408,18 +1376,18 @@ export default function App() {
                     fallback={
                       <span>
                         {serverState() === "error"
-                          ? "Couldn't reach Gmail · showing mail saved on this PC"
+                          ? `Couldn't reach ${isDemo ? "the demo mailbox" : "Gmail"} · showing mail saved on this PC`
                           : serverState() === "done"
-                            ? `${rows().length.toLocaleString()} loaded results from Gmail and this PC`
+                            ? `${rows().length.toLocaleString()} loaded results from ${isDemo ? "the demo mailbox" : "Gmail"} and this PC`
                             : "Results from this PC"}
                       </span>
                     }
                   >
                     <span class="inline-block size-3 animate-spin rounded-full border-2 border-primary border-t-transparent" />
-                    <span>Searching all of Gmail…</span>
+                    <span>{isDemo ? "Searching the demo mailbox…" : "Searching all of Gmail…"}</span>
                   </Show>
                   <Show when={serverState() === "error"}>
-                    <button class="rounded-full px-2 py-1 font-medium text-primary hover:bg-hover" onClick={() => setServerRetry((n) => n + 1)}>Retry Gmail search</button>
+                    <button class="rounded-full px-2 py-1 font-medium text-primary hover:bg-hover" onClick={() => setServerRetry((n) => n + 1)}>{isDemo ? "Retry search" : "Retry Gmail search"}</button>
                   </Show>
                 </div>
               </Show>
@@ -1449,9 +1417,12 @@ export default function App() {
                 selectionDisabled={bulkBusy() || selectingAll() || !selectionReady()}
                 viewKey={selectionScope()}
                 inInbox={inInbox()}
+                compactLayout={!!selected() && layout() === "right"}
+                accountColors={accountColors()}
                 onOpen={openThread}
+                onPrefetch={prefetchThread}
                 onEndReached={loadMore}
-                onCopyCode={(c) => void copyCode(c)}
+                onCopyCode={(c, t) => void copyCode(c, t)}
               />
               </div>
             </section>
@@ -1480,6 +1451,7 @@ export default function App() {
                 <Reader
                   messages={messages()}
                   accountId={selectedAccount()}
+                  labels={labels()}
                   loading={msgLoading()}
                   error={bodyError()}
                   onRetry={() => {
@@ -1487,19 +1459,35 @@ export default function App() {
                     if (id) void loadThread(id, true);
                   }}
                   onBack={() => setSelected(null)}
-                  onCopyCode={(c) => void copyCode(c)}
+                  onCopyCode={(c, m) => void copyCode(c, current(), m)}
+                  onOpenSignInLink={(href, m) => openSignInLink(href, m)}
                   onOtpChanged={() => {
                     const id = selected();
                     if (id) void loadThread(id, true);
                   }}
                   onArchive={
-                    inInbox()
+                    inInbox() || inUserLabel()
                       ? () => {
                           const t = current();
                           if (t) archive(t);
                         }
                       : undefined
                   }
+                  archiveLabel={inUserLabel() ? `Remove "${activeUserLabelName()}"` : "Archive"}
+                  onRestoreInbox={
+                    label() === "TRASH"
+                      ? () => {
+                          const t = current();
+                          if (t) restoreToInbox(t);
+                        }
+                      : label() === "SPAM"
+                        ? () => {
+                            const t = current();
+                            if (t) notSpam(t);
+                          }
+                        : undefined
+                  }
+                  restoreLabel={label() === "SPAM" ? "Not spam" : "Move to Inbox"}
                   onTrash={() => {
                     const t = current();
                     if (t) trash(t);
@@ -1507,6 +1495,10 @@ export default function App() {
                   onSpam={() => {
                     const t = current();
                     if (t) markSpam(t);
+                  }}
+                  onLabels={() => {
+                    const t = current();
+                    if (t) void openLabelPicker(t);
                   }}
                   onToggleRead={() => {
                     const t = current();
@@ -1543,19 +1535,41 @@ export default function App() {
       </div>
       <Show when={compose()} keyed>
         {(c) => (
-          <Suspense fallback={<div role="status" class="fixed bottom-0 right-5 z-40 flex h-16 max-w-full items-center rounded-t-2xl bg-surface-high px-5 text-sm text-muted shadow-2xl">Opening message…</div>}>
-            <Compose
-              title={c.title}
-              initial={c.initial}
-              accountId={c.accountId}
-              accounts={accounts()}
-              canPickAccount={c.canPick}
-              startMaximized={c.startMaximized}
-              onSend={(d, a) => void sendDraft(d, a)}
-              onClose={closeCompose}
-              onDiscard={(d, a) => void discardCompose(d, a)}
-            />
-          </Suspense>
+          <ErrorBoundary
+            fallback={(err, reset) => (
+              <div role="alert" class="fixed bottom-0 right-5 z-40 flex h-16 max-w-full items-center gap-3 rounded-t-2xl bg-surface-high px-5 text-sm text-ink shadow-2xl">
+                <span>Couldn't open composer: {err instanceof Error ? err.message : "unknown error"}</span>
+                <button class="rounded-full px-2.5 py-1 text-xs font-medium text-primary hover:bg-hover" onClick={() => { reset(); setCompose(null); }}>Dismiss</button>
+              </div>
+            )}
+          >
+            <Suspense
+              fallback={
+                <div role="status" class="fixed bottom-0 right-5 z-40 flex h-16 max-w-full items-center gap-3 rounded-t-2xl bg-surface-high px-5 text-sm text-muted shadow-2xl">
+                  <span>Opening message…</span>
+                  <button
+                    aria-label="Cancel compose"
+                    class="grid size-7 place-items-center rounded-full text-muted hover:bg-hover hover:text-ink"
+                    onClick={() => setCompose(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+              }
+            >
+              <Compose
+                title={c.title}
+                initial={c.initial}
+                accountId={c.accountId}
+                accounts={accounts()}
+                canPickAccount={c.canPick}
+                startMaximized={c.startMaximized}
+                onSend={(d, a) => void sendDraft(d, a)}
+                onClose={closeCompose}
+                onDiscard={(d, a) => void discardCompose(d, a)}
+              />
+            </Suspense>
+          </ErrorBoundary>
         )}
       </Show>
       <Show when={palette()}>
@@ -1588,7 +1602,28 @@ export default function App() {
           onAccountNotify={(id, m) => void updateSetting(() => api.setNotifications(m, id))}
           onPauseHistory={(id, pause) => void pauseHistory(id, pause)}
           onAccountSettings={(id, st) => void updateSetting(() => api.setAccountSettings(id, st))}
+          update={updateState()}
+          onCheckUpdate={() => void checkUpdates(false)}
+          onDownloadUpdate={() => void downloadUpdate()}
+          onInstallUpdate={() => void installUpdate()}
+          onOpenUpdateDialog={() => setUpdateModalOpen(true)}
+          onCacheUpdated={() => {
+            void refetchStatus();
+            setTick((n) => n + 1);
+          }}
         />
+      </Show>
+      <Show when={updateModalOpen() && updateState()}>
+        {(upd) => (
+          <UpdateDialog
+            state={upd()}
+            onCheck={() => void checkUpdates(true)}
+            onDownload={() => void downloadUpdate()}
+            onInstall={() => void installUpdate()}
+            onDismiss={() => void dismissUpdate()}
+            onClose={() => setUpdateModalOpen(false)}
+          />
+        )}
       </Show>
       <Show when={onboarding() && status()}>
         <Onboarding
@@ -1615,7 +1650,10 @@ export default function App() {
           from={DEMO.otpFrom}
           code={DEMO.otpCode}
           subject={DEMO.otpSubject}
-          onCopy={() => void copyCode(DEMO.otpCode)}
+          onCopy={() => {
+            const row = rows().find((t) => t.threadId === DEMO.otpThreadId);
+            void copyCode(DEMO.otpCode, row);
+          }}
           onOpen={() => {
             setDemoToast(false);
             const list = rows();
@@ -1624,6 +1662,18 @@ export default function App() {
           }}
           onDismiss={() => setDemoToast(false)}
         />
+      </Show>
+      <Show when={labelModal()}>
+        {(modal) => (
+          <LabelPicker
+            subject={modal().thread.subject}
+            labels={labels()}
+            activeIds={modal().baseLabels}
+            onToggle={(l, apply) => toggleThreadLabel(modal().thread, l, apply)}
+            onCreate={(name) => createAndRefreshLabel(modal().thread, name)}
+            onClose={() => setLabelModal(null)}
+          />
+        )}
       </Show>
       <DialogHost />
       <SnackbarHost />

@@ -5,6 +5,28 @@ All notable changes to Pulse Mail are documented here. The format follows
 the 1.0 hardening milestone. Released binaries are on
 [GitHub Releases](https://github.com/abdallahsaber065/pulse-mail/releases).
 
+## [0.5.0] — 2026-12-07
+
+Faster, smoother daily-driver mail triage, smarter verification codes, and a
+complete in-app update experience.
+
+### Added
+
+- **Full in-app updates**: Check for updates manually or automatically (on startup and at most once a day when you open the window — never polling in the background), watch live download progress, read release notes in an in-app update dialog, and restart & install whenever you're ready. Control auto-checks and background downloads from **Settings → System → Updates**, the system tray menu, or the Command Palette (`Ctrl+K`).
+- **Auto-mark verification mail as read**: Copying a one-time code (from a list chip, reader banner, right-click menu, `Shift+C`, Command Palette, or native Windows/Linux notification toast) or opening a sign-in link automatically marks unread verification mail as read, with a one-click **Undo** (toggleable in **Settings → Alerts → Verification codes**).
+- **Custom label creation & searchable Label Picker (`l`)**: Create new Gmail labels right inside the label picker and toggle labels on any conversation without leaving the keyboard.
+- **Bulk triage & recovery actions**: Bulk **Archive**, **Star**, **Read**, **Unread**, and **Trash** from the selection bar, **Archive** inside custom labels to remove that label with Undo, and **Move to Inbox** / **Not spam** recovery in Trash and Spam.
+- **Multi-message thread folding**: Older read messages in long conversations fold into compact summary cards with **Expand all / Collapse all**.
+- **Multi-account shortcuts & inbox color stripes**: Jump between accounts with `Ctrl+0` (All inboxes) and `Ctrl+1…9`, with subtle color stripes identifying each account in unified inbox views.
+- **Cache maintenance tools**: Automatic old-body cleanup when reaching your storage budget, plus **Free up space**, **Compact cache**, and **Rebuild search index** in **Settings → Storage**.
+
+### Changed
+
+- **Zero-lag actions**: Archiving, starring, labeling, and bulk triage commit locally right away and sync to Gmail in the background, so slow networks or ongoing sync never stall clicks or checkboxes. If Gmail rejects a change, Pulse Mail reverts it and tells you clearly.
+- **Smoother navigation & rendering**: Hovering or moving through the list preloads conversations, revisiting emails remembers frame height without layout jumps, split-pane triage automatically advances to the next conversation after archive/trash/spam, and switching folders remembers your scroll position.
+- **Modernized split-pane & Compose polish**: Adaptive 2-line rows in narrow split-pane mode, floating hover action trays, recipient pills with autocomplete in Compose, sticky Settings tabs, grouped keyboard shortcut help (`?`), and improved attachment preview zoom controls.
+- **Faster wake & reconnect**: Returning from sleep or offline immediately reconnects real-time mail push instead of waiting for backoff, and idle tray memory trims automatically after hiding the window.
+
 ## [0.4.4] — 2026-11-01
 
 ### Changed

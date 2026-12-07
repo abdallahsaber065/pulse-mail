@@ -98,10 +98,24 @@ pub struct AppStatus {
     db_bytes: i64,
 }
 
-fn account_infos(state: &AppState, store: &crate::store::Store) -> rusqlite::Result<Vec<AccountInfo>> {
-    let unread: std::collections::HashMap<i64, i64> = store.inbox_unread()?.into_iter().collect();
-    Ok(store
-        .accounts()?
+#[tauri::command]
+pub async fn get_status(app: AppHandle, state: State<'_, AppState>) -> CmdResult<AppStatus> {
+    let path = client_config::resolve_path(&state.config_dir);
+    let configured = client_config::load(&path).is_ok();
+    let read_store = state.read_store.clone();
+    let (account_rows, unread, notifications, prefs, db_bytes) =
+        tauri::async_runtime::spawn_blocking(move || -> CmdResult<_> {
+            let store = read_store.lock().unwrap_or_else(|e| e.into_inner());
+            let unread: std::collections::HashMap<i64, i64> = store.inbox_unread()?.into_iter().collect();
+            let accounts = store.accounts()?;
+            let notifications = store.get_setting("notifications")?.unwrap_or_else(|| "all".into());
+            let prefs = crate::prefs::all(&store);
+            let db_bytes = store.db_size().unwrap_or(0);
+            Ok((accounts, unread, notifications, prefs, db_bytes))
+        })
+        .await
+        .map_err(|_| CmdError::new("Couldn't read status. Try again."))??;
+    let accounts: Vec<AccountInfo> = account_rows
         .into_iter()
         .map(|a| AccountInfo {
             sync: state.status_snapshot(a.id).unwrap_or_else(|| SyncStatus {
@@ -112,22 +126,7 @@ fn account_infos(state: &AppState, store: &crate::store::Store) -> rusqlite::Res
             unread: unread.get(&a.id).copied().unwrap_or(0),
             account: a,
         })
-        .collect())
-}
-
-#[tauri::command]
-pub fn get_status(app: AppHandle, state: State<'_, AppState>) -> CmdResult<AppStatus> {
-    let path = client_config::resolve_path(&state.config_dir);
-    let configured = client_config::load(&path).is_ok();
-    let (accounts, notifications, prefs, db_bytes) = {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            account_infos(&state, &store)?,
-            store.get_setting("notifications")?.unwrap_or_else(|| "all".into()),
-            crate::prefs::all(&store),
-            store.db_size().unwrap_or(0),
-        )
-    };
+        .collect();
     Ok(AppStatus {
         client_configured: configured,
         client_config_path: path.display().to_string(),
@@ -149,7 +148,7 @@ pub fn get_status(app: AppHandle, state: State<'_, AppState>) -> CmdResult<AppSt
 
 /// The named account, or the default one when `account_id` is None.
 pub(crate) fn resolve_account(state: &AppState, account_id: Option<i64>) -> CmdResult<Account> {
-    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    let store = state.read_store.lock().unwrap_or_else(|e| e.into_inner());
     let found = match account_id {
         Some(id) => store.account(id)?,
         None => store.primary_account()?,
@@ -341,14 +340,19 @@ pub struct AccountStorage {
 }
 
 #[tauri::command]
-pub fn account_storage(state: State<'_, AppState>, account_id: i64) -> CmdResult<AccountStorage> {
+pub async fn account_storage(state: State<'_, AppState>, account_id: i64) -> CmdResult<AccountStorage> {
     let a = resolve_account(&state, Some(account_id))?;
-    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(AccountStorage {
-        messages: store.message_count(a.id)?,
-        db_bytes: store.account_db_bytes(a.id)?,
-        files_bytes: store.stored_attachment_bytes(Some(a.id))?,
+    let read_store = state.read_store.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<AccountStorage> {
+        let store = read_store.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(AccountStorage {
+            messages: store.message_count(a.id)?,
+            db_bytes: store.account_db_bytes(a.id)?,
+            files_bytes: store.stored_attachment_bytes(Some(a.id))?,
+        })
     })
+    .await
+    .map_err(|_| CmdError::new("Couldn't read storage usage."))?
 }
 
 #[derive(Debug, Serialize)]
@@ -535,35 +539,40 @@ fn rescan_otp_if_needed(app: &AppHandle) {
 /// Labels of one account; with `account_id` None and several accounts, the
 /// unified view: system labels with counts summed across accounts.
 #[tauri::command]
-pub fn list_labels(state: State<'_, AppState>, account_id: Option<i64>) -> CmdResult<Vec<LabelRow>> {
-    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(id) = account_id {
-        return Ok(store.list_labels(id)?);
-    }
-    match store.accounts()?.as_slice() {
-        [] => Ok(Vec::new()),
-        [only] => Ok(store.list_labels(only.id)?),
-        many => {
-            let mut merged: Vec<LabelRow> = Vec::new();
-            for a in many {
-                for l in store.list_labels(a.id)? {
-                    match merged.iter_mut().find(|m| m.id == l.id) {
-                        Some(m) => {
-                            m.unread += l.unread;
-                            m.total += l.total;
+pub async fn list_labels(state: State<'_, AppState>, account_id: Option<i64>) -> CmdResult<Vec<LabelRow>> {
+    let store = state.read_store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = account_id {
+            return Ok(store.list_labels(id)?);
+        }
+        match store.accounts()?.as_slice() {
+            [] => Ok(Vec::new()),
+            [only] => Ok(store.list_labels(only.id)?),
+            many => {
+                let mut merged: Vec<LabelRow> = Vec::new();
+                for a in many {
+                    for l in store.list_labels(a.id)? {
+                        match merged.iter_mut().find(|m| m.id == l.id) {
+                            Some(m) => {
+                                m.unread += l.unread;
+                                m.total += l.total;
+                            }
+                            None => merged.push(l),
                         }
-                        None => merged.push(l),
                     }
                 }
+                Ok(merged)
             }
-            Ok(merged)
         }
-    }
+    })
+    .await
+    .map_err(|_| CmdError::new("Labels didn't load. Try again."))?
 }
 
 /// Threads in a label. `account_id` None = every account (unified inbox).
-// Async + spawn_blocking: sync commands run on the main thread, and this
-// query aggregates whole folders — it must never freeze the UI.
+// Async + spawn_blocking on read_store: never blocks the main thread or waits
+// on sync writes.
 #[tauri::command]
 pub async fn list_threads(
     state: State<'_, AppState>,
@@ -579,7 +588,7 @@ pub async fn list_threads(
     {
         return Err(CmdError::new("Unknown inbox tab."));
     }
-    let store = state.store.clone();
+    let store = state.read_store.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let store = store.lock().unwrap_or_else(|e| e.into_inner());
         Ok(store.list_threads_in(
@@ -604,11 +613,10 @@ pub struct CategoryCount {
 
 /// Gmail inbox tabs (Primary, Promotions, Social, Updates, Forums) with
 /// unread and total thread counts, for one account or all.
-// Async + spawn_blocking: the aggregate scans every message on big
-// mailboxes and must not run on the main thread.
+// Async + spawn_blocking on read_store: aggregates never contend with sync writes.
 #[tauri::command]
 pub async fn category_counts(state: State<'_, AppState>, account_id: Option<i64>) -> CmdResult<Vec<CategoryCount>> {
-    let store = state.store.clone();
+    let store = state.read_store.clone();
     let counts = tauri::async_runtime::spawn_blocking(move || {
         let store = store.lock().unwrap_or_else(|e| e.into_inner());
         store.category_counts(account_id)
@@ -635,7 +643,7 @@ pub async fn category_counts(state: State<'_, AppState>, account_id: Option<i64>
 /// "Not a code" (useful = false, also clears that message's code) or a
 /// copied code (useful = true): adjusts future detection for the sender.
 #[tauri::command]
-pub fn otp_feedback(
+pub async fn otp_feedback(
     state: State<'_, AppState>,
     account_id: i64,
     sender: String,
@@ -646,13 +654,17 @@ pub fn otp_feedback(
     if let Some(id) = &message_id {
         validate::gmail_id(id)?;
     }
-    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    store.otp_feedback(account_id, &sender, useful, message_id.as_deref())?;
-    Ok(())
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<()> {
+        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        store.otp_feedback(account_id, &sender, useful, message_id.as_deref())?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| CmdError::new("Couldn't save that feedback."))?
 }
 
-// Async + spawn_blocking: FTS prefix scans can take a while on big
-// mailboxes; sync commands run on the main thread and would freeze the UI.
+// Async + spawn_blocking on read_store: FTS prefix scans never stall UI or sync.
 #[tauri::command]
 pub async fn search(
     state: State<'_, AppState>,
@@ -662,7 +674,7 @@ pub async fn search(
     offset: Option<i64>,
 ) -> CmdResult<Vec<ThreadRow>> {
     validate::text(&query, 500)?;
-    let store = state.store.clone();
+    let store = state.read_store.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let store = store.lock().unwrap_or_else(|e| e.into_inner());
         Ok(store.search_page(account_id, &query, limit.clamp(1, 200), offset.unwrap_or(0).max(0))?)
@@ -706,8 +718,14 @@ pub async fn search_server(
     for (id, r) in results {
         match r {
             Ok(ids) => {
-                let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-                rows.extend(store.threads_for_messages(id, &ids)?);
+                let read_store = state.read_store.clone();
+                let found = tauri::async_runtime::spawn_blocking(move || {
+                    let store = read_store.lock().unwrap_or_else(|e| e.into_inner());
+                    store.threads_for_messages(id, &ids)
+                })
+                .await
+                .map_err(|_| CmdError::new("The search didn't finish. Try again."))??;
+                rows.extend(found);
             }
             Err(e) => {
                 tracing::warn!(error = %e, "server search failed");
@@ -723,15 +741,103 @@ pub async fn search_server(
 }
 
 #[tauri::command]
-pub fn get_thread(
+pub async fn get_thread(
     state: State<'_, AppState>,
     thread_id: String,
     account_id: Option<i64>,
 ) -> CmdResult<Vec<MessageRow>> {
     validate::gmail_id(&thread_id)?;
     let id = resolve_account(&state, account_id)?.id;
-    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(store.get_thread(id, &thread_id)?)
+    let read_store = state.read_store.clone();
+    let tid = thread_id.clone();
+    let rows = tauri::async_runtime::spawn_blocking(move || {
+        let store = read_store.lock().unwrap_or_else(|e| e.into_inner());
+        store.get_thread(id, &tid)
+    })
+    .await
+    .map_err(|_| CmdError::new("Couldn't open that conversation."))??;
+    if !rows.is_empty() {
+        // Record LRU access off the critical path so opening a thread never
+        // waits behind a sync write transaction.
+        let write_store = state.store.clone();
+        let tid = thread_id;
+        let ts = now_ms();
+        tauri::async_runtime::spawn_blocking(move || {
+            let store = write_store.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = store.touch_thread(id, &tid, ts);
+        });
+    }
+    Ok(rows)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheMaintenanceResult {
+    pub before_bytes: i64,
+    pub after_bytes: i64,
+    pub evicted: usize,
+    pub healthy: bool,
+}
+
+/// Checkpoint WAL, VACUUM freed pages, and verify SQLite integrity.
+#[tauri::command]
+pub async fn compact_cache(state: State<'_, AppState>) -> CmdResult<CacheMaintenanceResult> {
+    state.render_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        let (before_bytes, after_bytes) = store.compact_cache()?;
+        let healthy = store.quick_check()?;
+        Ok(CacheMaintenanceResult {
+            before_bytes,
+            after_bytes,
+            evicted: 0,
+            healthy,
+        })
+    })
+    .await
+    .map_err(|_| CmdError::new("Couldn't compact the local cache."))?
+}
+
+/// Free space by evicting least-recently-opened read, non-starred message bodies
+/// older than 30 days (or until storage fits within budget), then compact.
+#[tauri::command]
+pub async fn evict_cache(state: State<'_, AppState>, target_mb: Option<i64>) -> CmdResult<CacheMaintenanceResult> {
+    state.render_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+        let before_bytes = store.db_size()?;
+        let budget_mb = target_mb
+            .filter(|&mb| mb >= 0)
+            .unwrap_or_else(|| crate::prefs::get_num(&store, "storage_budget_mb") as i64);
+        let budget_bytes = budget_mb.saturating_mul(1024 * 1024);
+        let keep_after = now_ms() - 30 * 86_400_000;
+        let evicted = store.evict_bodies_to_budget(budget_bytes, keep_after)?;
+        let after_bytes = store.db_size()?;
+        let healthy = store.quick_check()?;
+        Ok(CacheMaintenanceResult {
+            before_bytes,
+            after_bytes,
+            evicted,
+            healthy,
+        })
+    })
+    .await
+    .map_err(|_| CmdError::new("Couldn't free up space right now."))?
+}
+
+/// Rebuild the local FTS5 full-text search index from cached messages.
+#[tauri::command]
+pub async fn rebuild_search_index(state: State<'_, AppState>) -> CmdResult<()> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        store.rebuild_fts()?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| CmdError::new("Couldn't rebuild the search index."))?
 }
 
 /// Check for mail now. `manual` (default true) = the user asked, so the UI
@@ -753,13 +859,18 @@ pub fn take_pending_open(state: State<'_, AppState>) -> Option<OpenTarget> {
 }
 
 #[tauri::command]
-pub fn copy_text(app: AppHandle, text: String, secret: Option<bool>) -> CmdResult<()> {
+pub async fn copy_text(app: AppHandle, text: String, secret: Option<bool>) -> CmdResult<()> {
     validate::text(&text, 10_000)?;
-    if secret.unwrap_or(false) {
-        crate::copy_secret(&app, &text);
-    } else {
-        crate::copy_to_clipboard(&app, &text);
-    }
+    let is_secret = secret.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        if is_secret {
+            crate::copy_secret(&app, &text);
+        } else {
+            crate::copy_to_clipboard(&app, &text);
+        }
+    })
+    .await
+    .map_err(|_| CmdError::new("Couldn't copy to clipboard."))?;
     Ok(())
 }
 
@@ -787,12 +898,17 @@ pub fn open_logs_dir(app: AppHandle) -> CmdResult<()> {
 }
 
 #[tauri::command]
-pub fn set_destroy_on_close(state: State<'_, AppState>, enabled: bool) -> CmdResult<()> {
-    state
-        .store
-        .lock()
-        .unwrap()
-        .set_setting("destroy_on_close", if enabled { "1" } else { "0" })?;
+pub async fn set_destroy_on_close(state: State<'_, AppState>, enabled: bool) -> CmdResult<()> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<()> {
+        store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_setting("destroy_on_close", if enabled { "1" } else { "0" })?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| CmdError::new("Couldn't save that setting."))??;
     state.destroy_on_close.store(enabled, Ordering::Relaxed);
     Ok(())
 }
@@ -822,19 +938,10 @@ pub async fn load_thread(
         // inline "Couldn't load" state with Retry.
         engine.load_thread_bodies(&thread_id).await?;
     }
-    get_thread(state, thread_id, account_id)
+    get_thread(state, thread_id, account_id).await
 }
 
-/// Add/remove Gmail labels on a thread: archive (-INBOX), star (+STARRED),
-/// read (-UNREAD), unread (+UNREAD). Optimistic; rolled back on failure.
-#[tauri::command]
-pub async fn modify_thread(
-    state: State<'_, AppState>,
-    thread_id: String,
-    add: Vec<String>,
-    remove: Vec<String>,
-    account_id: Option<i64>,
-) -> CmdResult<()> {
+fn validate_modify_labels(add: &[String], remove: &[String]) -> CmdResult<()> {
     // CATEGORY_* moves a thread between Gmail's inbox tabs (allowed by the
     // existing https://mail.google.com/ scope).
     const ALLOWED: &[&str] = &[
@@ -850,23 +957,125 @@ pub async fn modify_thread(
         "CATEGORY_UPDATES",
         "CATEGORY_FORUMS",
     ];
-    validate::gmail_id(&thread_id)?;
     if add.len() + remove.len() > 10 {
         return Err(CmdError::new("That action isn't supported."));
     }
-    for l in add.iter().chain(&remove) {
+    for l in add.iter().chain(remove) {
         validate::label_id(l)?;
     }
     if add
         .iter()
-        .chain(&remove)
+        .chain(remove)
         .any(|l| !ALLOWED.contains(&l.as_str()) && !l.starts_with("Label_"))
     {
         return Err(CmdError::new("That action isn't supported."));
     }
+    Ok(())
+}
+
+/// Add/remove Gmail labels on a thread: archive (-INBOX), star (+STARRED),
+/// read (-UNREAD), unread (+UNREAD). Local-first; flushed by the account's
+/// background mutation worker and rolled back on remote failure.
+#[tauri::command]
+pub async fn modify_thread(
+    state: State<'_, AppState>,
+    thread_id: String,
+    add: Vec<String>,
+    remove: Vec<String>,
+    account_id: Option<i64>,
+) -> CmdResult<()> {
+    validate::gmail_id(&thread_id)?;
+    validate_modify_labels(&add, &remove)?;
     let engine = engine_for(&state, account_id).await?;
     engine.modify_thread(&thread_id, &add, &remove).await?;
     Ok(())
+}
+
+/// Apply the same label change to a batch of threads in one IPC call and one
+/// SQLite transaction per account, then flush to Gmail in the background.
+#[tauri::command]
+pub async fn modify_threads_batch(
+    state: State<'_, AppState>,
+    items: Vec<crate::store::selection::ThreadKey>,
+    add: Vec<String>,
+    remove: Vec<String>,
+) -> CmdResult<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    if items.len() > 500 {
+        return Err(CmdError::new("Too many conversations selected for one action."));
+    }
+    validate_modify_labels(&add, &remove)?;
+    let mut grouped: std::collections::BTreeMap<i64, Vec<String>> = std::collections::BTreeMap::new();
+    for item in items {
+        validate::gmail_id(&item.thread_id)?;
+        let list = grouped.entry(item.account_id).or_default();
+        if !list.contains(&item.thread_id) {
+            list.push(item.thread_id);
+        }
+    }
+    let engines: Vec<(Arc<sync::Engine>, Vec<String>)> = {
+        let syncs = state.syncs.lock().await;
+        let mut out = Vec::with_capacity(grouped.len());
+        for (aid, tids) in grouped {
+            let engine = syncs
+                .get(&aid)
+                .map(|c| c.engine())
+                .ok_or_else(|| CmdError::new("That account isn't connected right now."))?;
+            out.push((engine, tids));
+        }
+        out
+    };
+    for (engine, tids) in engines {
+        engine.modify_threads_batch(&tids, &add, &remove).await?;
+    }
+    Ok(())
+}
+
+/// Create a custom Gmail user label and persist it locally so the sidebar and
+/// label picker see it immediately.
+#[tauri::command]
+pub async fn create_label(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+    account_id: Option<i64>,
+) -> CmdResult<LabelRow> {
+    let trimmed = validate::label_name(&name)?;
+    let engine = engine_for(&state, account_id).await?;
+    let acct = engine.account_id();
+    let created = engine
+        .with_token(|t| {
+            let e = engine.clone();
+            let trimmed = trimmed.clone();
+            async move { e.gmail().create_label(&t, &trimmed).await }
+        })
+        .await?;
+    let row = LabelRow {
+        id: created.id,
+        name: created.name,
+        kind: if created.kind.is_empty() {
+            "user".into()
+        } else {
+            created.kind
+        },
+        unread: created.messages_unread,
+        total: created.messages_total,
+    };
+    let store = state.store.clone();
+    let row_db = row.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<()> {
+        store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upsert_label(acct, &row_db)?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| CmdError::new("Couldn't save that label."))??;
+    let _ = app.emit("counts-updated", ());
+    Ok(row)
 }
 
 /// Recent activity of every account, oldest first.
@@ -887,19 +1096,24 @@ pub fn get_activity(state: State<'_, AppState>) -> Vec<Activity> {
 /// Notification mode for one account, or (None) the default for new
 /// accounts and every existing account.
 #[tauri::command]
-pub fn set_notifications(state: State<'_, AppState>, mode: String, account_id: Option<i64>) -> CmdResult<()> {
+pub async fn set_notifications(state: State<'_, AppState>, mode: String, account_id: Option<i64>) -> CmdResult<()> {
     check_notify(&mode)?;
-    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
-    match account_id {
-        Some(id) => store.set_account_notify(id, &mode)?,
-        None => {
-            store.set_setting("notifications", &mode)?;
-            for a in store.accounts()? {
-                store.set_account_notify(a.id, &mode)?;
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<()> {
+        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        match account_id {
+            Some(id) => store.set_account_notify(id, &mode)?,
+            None => {
+                store.set_setting("notifications", &mode)?;
+                for a in store.accounts()? {
+                    store.set_account_notify(a.id, &mode)?;
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|_| CmdError::new("Couldn't save notification settings."))?
 }
 
 /// The one token manager for a mailbox (the credential store key), created on

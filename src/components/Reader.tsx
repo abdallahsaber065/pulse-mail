@@ -1,17 +1,18 @@
 import { createEffect, createSignal, For, Index, on, Show } from "solid-js";
 import { api } from "../lib/api";
-import { formatSize } from "../lib/format";
+import { formatSize, fullDate, labelName, listDate } from "../lib/format";
 import Icon, { type IconName } from "./Icon";
 import Avatar from "./Avatar";
 import EmailFrame from "./EmailFrame";
 import AttachmentPreview from "./AttachmentPreview";
 import Popover from "./ui/Popover";
-import { fullDate, labelName } from "../lib/format";
 import { theme } from "../lib/theme";
-import type { Attachment, Message, RenderedMessage, Category } from "../lib/types";
+import type { Attachment, Category, Label, Message, RenderedMessage } from "../lib/types";
 
 interface Props {
   messages: Message[];
+  /** Labels for resolving custom label IDs to display names. */
+  labels?: Label[];
   /** Account the thread belongs to (null = default account). */
   accountId: number | null;
   /** Thread clicked but nothing cached for it yet. */
@@ -20,12 +21,18 @@ interface Props {
   error: string | null;
   onRetry(): void;
   onBack(): void;
-  onCopyCode(code: string): void;
+  onCopyCode(code: string, message?: Message): void;
+  /** Opening a sign-in / verification link card (also marks read when otp_mark_read is enabled). */
+  onOpenSignInLink?(href: string, message: Message): void;
   /** "Not a code" was pressed (the code is cleared; reload the thread). */
   onOtpChanged?(): void;
   onArchive?(): void;
+  archiveLabel?: string;
+  onRestoreInbox?(): void;
+  restoreLabel?: string;
   onTrash?(): void;
   onSpam?(): void;
+  onLabels?(): void;
   onToggleRead(): void;
   onToggleStar(): void;
   onToggleImportant?(): void;
@@ -81,11 +88,32 @@ export default function Reader(p: Props) {
   const [version, setVersion] = createSignal(0);
   const [copied, setCopied] = createSignal(false);
   const [catMenuOpen, setCatMenuOpen] = createSignal(false);
+  const [expandedMap, setExpandedMap] = createSignal<Record<string, boolean>>({});
   const [quickReplyOpen, setQuickReplyOpen] = createSignal(false);
   const [quickReplyText, setQuickReplyText] = createSignal("");
   const [quickReplyMode, setQuickReplyMode] = createSignal<"reply" | "reply_all">("reply");
   const [quickSending, setQuickSending] = createSignal(false);
   const [preview, setPreview] = createSignal<{ message: Message; attachment: Attachment } | null>(null);
+
+  createEffect(
+    on(
+      () => p.messages[0]?.threadId,
+      () => setExpandedMap({}),
+    ),
+  );
+
+  const isMsgExpanded = (m: Message, idx: number) =>
+    p.messages.length < 2 || (expandedMap()[m.id] ?? (m.unread || idx === p.messages.length - 1));
+
+  const allExpanded = () =>
+    p.messages.length >= 2 && p.messages.every((m, idx) => isMsgExpanded(m, idx));
+
+  const toggleAllMessages = () => {
+    const target = !allExpanded();
+    const next: Record<string, boolean> = {};
+    for (const m of p.messages) next[m.id] = target;
+    setExpandedMap(next);
+  };
 
   createEffect(() => {
     const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
@@ -134,7 +162,7 @@ export default function Reader(p: Props) {
       .catch((e) => console.warn(e));
   };
   const copy = (code: string) => {
-    p.onCopyCode(code);
+    p.onCopyCode(code, otpMsg());
     feedback(true);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1600);
@@ -167,11 +195,11 @@ export default function Reader(p: Props) {
 
   const [togglingDark, setTogglingDark] = createSignal(false);
   let readerScroll: HTMLDivElement | undefined;
-  // A new thread starts at the top; label/state refreshes of the same thread
-  // (same message ids) keep the reading position.
+  // A new thread starts at the top; label/state refreshes or new replies in
+  // the same thread keep the reading position.
   createEffect(
     on(
-      () => p.messages.map((m) => m.id).join(","),
+      () => p.messages[0]?.threadId,
       () => {
         if (readerScroll) readerScroll.scrollTop = 0;
       },
@@ -205,13 +233,23 @@ export default function Reader(p: Props) {
         <div class="no-print sticky top-0 z-10 flex h-12 items-center gap-1 border-b border-divider bg-surface px-2">
           <Btn icon="back" title="Back to list (u)" onClick={p.onBack} />
           <div class="mx-1 h-5 w-px bg-divider" />
-          <Show when={p.onArchive}>
-            <Btn icon="archive" title="Archive (e)" onClick={() => p.onArchive!()} />
+          <Show when={p.onRestoreInbox}>
+            <button
+              type="button"
+              class="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-surface-container px-3 text-xs font-medium text-primary hover:bg-primary/10 transition-colors"
+              onClick={() => p.onRestoreInbox!()}
+            >
+              <Icon name={p.restoreLabel === "Not spam" ? "checkCircle" : "unarchive"} size={16} />
+              <span>{p.restoreLabel ?? "Move to Inbox"}</span>
+            </button>
           </Show>
-          <Show when={p.onTrash}>
+          <Show when={p.onArchive}>
+            <Btn icon="archive" title={`${p.archiveLabel ?? "Archive"} (e)`} onClick={() => p.onArchive!()} />
+          </Show>
+          <Show when={p.onTrash && p.restoreLabel !== "Move to Inbox"}>
             <Btn icon="trash" title="Move to trash (#)" onClick={() => p.onTrash!()} />
           </Show>
-          <Show when={p.onSpam}>
+          <Show when={p.onSpam && p.restoreLabel !== "Not spam"}>
             <Btn icon="spam" title="Report spam (!)" onClick={() => p.onSpam!()} />
           </Show>
           <Btn
@@ -227,6 +265,9 @@ export default function Reader(p: Props) {
               onClick={p.onToggleImportant!}
               active={important()}
             />
+          </Show>
+          <Show when={p.onLabels}>
+            <Btn icon="label" title="Apply labels (l)" onClick={() => p.onLabels!()} />
           </Show>
           <Show when={p.onMoveCategory}>
             <div class="mx-1 h-5 w-px bg-divider" />
@@ -292,8 +333,17 @@ export default function Reader(p: Props) {
               })()}
             </div>
           </Show>
-          <div class="ml-auto flex items-center gap-1">
-            <span class="pr-2 text-xs text-faint">{p.messages.length > 1 ? `${p.messages.length} messages` : ""}</span>
+          <div class="ml-auto flex shrink-0 items-center gap-1">
+            <Show when={p.messages.length > 1}>
+              <button
+                type="button"
+                class="shrink-0 whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-medium text-muted hover:bg-hover hover:text-text transition-colors"
+                onClick={toggleAllMessages}
+              >
+                {allExpanded() ? "Collapse all" : "Expand all"}
+              </button>
+              <span class="shrink-0 whitespace-nowrap pr-2 text-xs text-faint">{p.messages.length} messages</span>
+            </Show>
             <Show when={theme.isDark()}>
               <Btn
                 icon={p.emailDark === "smart" ? "contrast" : "lightMode"}
@@ -305,7 +355,7 @@ export default function Reader(p: Props) {
           </div>
         </div>
 
-        <div class="px-6 pb-10 pt-4">
+        <div class="px-6 pb-14 pt-4">
           <div class="mb-4 flex flex-wrap items-center gap-2 pl-14">
             <h1 class="selectable font-display text-[22px] leading-tight text-text" dir="auto">
               {first().subject || "(no subject)"}
@@ -313,6 +363,11 @@ export default function Reader(p: Props) {
             <For each={first().labelIds.filter((l) => !SYSTEM_INTERNAL.has(l))}>
               {(l) => {
                 const isCat = l in CATEGORY_NAMES;
+                const resolved = () => {
+                  if (isCat) return CATEGORY_NAMES[l];
+                  const found = p.labels?.find((x) => x.id === l);
+                  return labelName(l, found?.name ?? l);
+                };
                 return (
                   <span
                     class={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium ${
@@ -322,7 +377,7 @@ export default function Reader(p: Props) {
                     }`}
                   >
                     <Show when={isCat}><Icon name="label" size={12} /></Show>
-                    {isCat ? CATEGORY_NAMES[l] : labelName(l, l)}
+                    {resolved()}
                   </span>
                 );
               }}
@@ -368,7 +423,11 @@ export default function Reader(p: Props) {
                 </div>
                 <button
                   class="no-print flex items-center gap-2 rounded-full bg-otp px-4 py-2 text-sm font-medium text-surface hover:brightness-110"
-                  onClick={() => p.onLink(m().otpLink!, "Sign-in link")}
+                  onClick={() => {
+                    feedback(true);
+                    if (p.onOpenSignInLink) p.onOpenSignInLink(m().otpLink!, m());
+                    else p.onLink(m().otpLink!, "Sign-in link");
+                  }}
                 >
                   <Icon name="openExternal" size={18} /> Open
                 </button>
@@ -384,23 +443,74 @@ export default function Reader(p: Props) {
           </Show>
 
           <Index each={p.messages}>
-            {(m) => {
+            {(m, idx) => {
               const r = () => info()[m().id];
               const hidden = () => (r()?.remoteImages ?? 0) > 0 && (r()?.imagesShown ?? 0) === 0 && !imagesFor().has(m().id);
+              const expanded = () => isMsgExpanded(m(), idx);
               return (
-                <article class="mb-6">
-                  <div class="mb-3 flex items-start gap-3">
-                    <Avatar name={m().fromName} email={m().fromEmail} />
-                    <div class="min-w-0 flex-1">
-                      <div class="flex items-baseline gap-2">
-                        <span class="selectable truncate font-semibold text-text" dir="auto">{m().fromName || m().fromEmail}</span>
-                        <span class="selectable truncate text-xs text-muted">&lt;{m().fromEmail}&gt;</span>
-                        <span class="ml-auto shrink-0 text-xs text-muted">{fullDate(m().internalDate)}</span>
-                        <span class="no-print -my-2 flex shrink-0 items-center">
+                <article class="mb-4">
+                  <Show
+                    when={expanded()}
+                    fallback={
+                      <button
+                        type="button"
+                        class="flex w-full items-center gap-3 rounded-xl border border-divider/70 bg-surface-container/40 px-3 py-2.5 text-left transition-colors hover:bg-surface-container"
+                        aria-expanded={false}
+                        onClick={() => setExpandedMap((prev) => ({ ...prev, [m().id]: true }))}
+                      >
+                        <Avatar name={m().fromName} email={m().fromEmail} />
+                        <span class="shrink-0 truncate max-w-[160px] text-sm font-semibold text-text" dir="auto">
+                          {m().fromName || m().fromEmail}
+                        </span>
+                        <span class="min-w-0 flex-1 truncate text-xs text-muted" dir="auto">
+                          {m().snippet}
+                        </span>
+                        <Show when={m().hasAttachments}>
+                          <Icon name="attach" size={14} class="shrink-0 text-faint" />
+                        </Show>
+                        <span class="shrink-0 whitespace-nowrap text-xs text-faint">
+                          {listDate(m().internalDate)}
+                        </span>
+                      </button>
+                    }
+                  >
+                    <div class="mb-3 flex items-start gap-3">
+                      <Avatar name={m().fromName} email={m().fromEmail} />
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center gap-2">
+                          <div
+                            class={`flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 ${p.messages.length >= 2 ? "cursor-pointer" : ""}`}
+                            onClick={() => {
+                              if (p.messages.length >= 2) {
+                                setExpandedMap((prev) => ({ ...prev, [m().id]: false }));
+                              }
+                            }}
+                          >
+                            <span class="selectable truncate font-semibold text-text" dir="auto">{m().fromName || m().fromEmail}</span>
+                            <span class="selectable truncate text-xs text-muted">&lt;{m().fromEmail}&gt;</span>
+                          </div>
+                          <span class="shrink-0 whitespace-nowrap text-xs text-muted">{fullDate(m().internalDate)}</span>
+                          <span class="no-print -my-2 flex shrink-0 items-center">
+                            <Show when={p.messages.length >= 2}>
+                              <Btn
+                                icon="chevronDown"
+                                title="Collapse message"
+                                onClick={() => setExpandedMap((prev) => ({ ...prev, [m().id]: false }))}
+                              />
+                            </Show>
+                            <Btn icon="reply" title="Reply (r)" onClick={() => p.onCompose(m(), "reply")} />
+                            <Btn icon="forward" title="Forward (f)" onClick={() => p.onCompose(m(), "forward")} />
+                          </span>
+                        </div>
+                        <div class="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted">
+                          <span class="min-w-0 flex-1 truncate">
+                            to {m().toList || "me"}
+                            <Show when={m().ccList}>, cc {m().ccList}</Show>
+                          </span>
                           <Show when={unsubLink(m().listUnsubscribe)}>
                             {(href) => (
                               <button
-                                class="mr-1 rounded-full border border-outline px-2.5 py-1 text-[11px] font-medium text-muted hover:bg-hover hover:text-text"
+                                class="no-print shrink-0 rounded-full border border-outline px-2.5 py-0.5 text-[11px] font-medium text-muted hover:bg-hover hover:text-text"
                                 title="Open this sender's unsubscribe link (in your browser, or as a pre-filled email)"
                                 onClick={() => p.onLink(href(), "Unsubscribe")}
                               >
@@ -408,123 +518,117 @@ export default function Reader(p: Props) {
                               </button>
                             )}
                           </Show>
-                          <Btn icon="reply" title="Reply (r)" onClick={() => p.onCompose(m(), "reply")} />
-                          <Btn icon="forward" title="Forward (f)" onClick={() => p.onCompose(m(), "forward")} />
-                        </span>
-                      </div>
-                      <div class="truncate text-xs text-muted">
-                        to {m().toList || "me"}
-                        <Show when={m().ccList}>, cc {m().ccList}</Show>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                  <div class="no-print ml-14 mb-3">
-                    <Show when={hidden() || (r()?.trackers ?? 0) > 0}>
-                      <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-surface-container/80 border border-divider/40 px-3.5 py-2 text-xs text-muted">
-                        <div class="flex items-center gap-2.5 min-w-0">
-                          <Show when={hidden()} fallback={<Icon name="shield" size={15} class="text-secondary shrink-0" />}>
-                            <Icon name="image" size={15} class="text-muted shrink-0" />
-                          </Show>
-                          <span class="truncate">
-                            {hidden()
-                              ? "Remote images hidden to protect privacy"
-                              : `${r()!.trackers === 1 ? "1 tracking pixel" : `${r()!.trackers} tracking pixels`} blocked`}
-                          </span>
-                        </div>
-                        <div class="flex items-center gap-3 shrink-0">
-                          <Show when={hidden()}>
-                            <button class="font-medium text-primary hover:underline" onClick={() => showImages(m().id)}>
-                              Show images
-                            </button>
-                            <Show when={m().fromEmail}>
-                              <button class="hidden sm:inline font-medium text-primary/80 hover:text-primary hover:underline" onClick={() => void alwaysShow(m())}>
-                                Always show
-                              </button>
+                    <div class="no-print ml-14 mb-3">
+                      <Show when={hidden() || (r()?.trackers ?? 0) > 0}>
+                        <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-surface-container/80 border border-divider/40 px-3.5 py-2 text-xs text-muted">
+                          <div class="flex items-center gap-2.5 min-w-0">
+                            <Show when={hidden()} fallback={<Icon name="shield" size={15} class="text-secondary shrink-0" />}>
+                              <Icon name="image" size={15} class="text-muted shrink-0" />
                             </Show>
-                          </Show>
-                          <Show when={(r()?.trackers ?? 0) > 0 && hidden()}>
-                            <span
-                              class="inline-flex items-center gap-1.5 rounded-full bg-secondary-container/80 px-2.5 py-0.5 text-[11px] font-medium text-on-secondary-container"
-                              title="Tracking pixels tell the sender when you open a message. Pulse Mail never loads them."
-                            >
-                              <Icon name="shield" size={12} />
-                              {r()!.trackers === 1 ? "Blocked a tracker" : `Blocked ${r()!.trackers} trackers`}
+                            <span class="truncate">
+                              {hidden()
+                                ? "Remote images hidden to protect privacy"
+                                : `${r()!.trackers === 1 ? "1 tracking pixel" : `${r()!.trackers} tracking pixels`} blocked`}
                             </span>
-                          </Show>
+                          </div>
+                          <div class="flex items-center gap-3 shrink-0">
+                            <Show when={hidden()}>
+                              <button class="font-medium text-primary hover:underline" onClick={() => showImages(m().id)}>
+                                Show images
+                              </button>
+                              <Show when={m().fromEmail}>
+                                <button class="hidden sm:inline font-medium text-primary/80 hover:text-primary hover:underline" onClick={() => void alwaysShow(m())}>
+                                  Always show
+                                </button>
+                              </Show>
+                            </Show>
+                            <Show when={(r()?.trackers ?? 0) > 0 && hidden()}>
+                              <span
+                                class="inline-flex items-center gap-1.5 rounded-full bg-secondary-container/80 px-2.5 py-0.5 text-[11px] font-medium text-on-secondary-container"
+                                title="Tracking pixels tell the sender when you open a message. Pulse Mail never loads them."
+                              >
+                                <Icon name="shield" size={12} />
+                                {r()!.trackers === 1 ? "Blocked a tracker" : `Blocked ${r()!.trackers} trackers`}
+                              </span>
+                            </Show>
+                          </div>
                         </div>
-                      </div>
-                    </Show>
-                  </div>
-                  <div class="pl-14">
-                    <Show
-                      when={m().bodyLoaded}
-                      fallback={
-                        <>
-                          <p class="selectable mb-2 text-sm text-muted" dir="auto">{m().snippet}</p>
-                          <Show when={p.error} fallback={<BodySkeleton />}>
-                            <div class="flex items-center gap-3 rounded-xl bg-danger-container px-4 py-3 text-sm text-on-danger-container" role="alert">
-                              <Icon name="error" size={18} />
-                              <span class="flex-1">Couldn't load this message. {p.error}</span>
-                              <button class="rounded-full px-3 py-1 font-medium text-primary hover:bg-hover" onClick={p.onRetry}>
-                                Retry
-                              </button>
-                            </div>
-                          </Show>
-                        </>
-                      }
-                    >
-                      <EmailFrame
-                        messageId={m().id}
-                        accountId={p.accountId}
-                        dark={theme.isDark()}
-                        showImages={imagesFor().has(m().id)}
-                        version={version() + (p.emailDark === "smart" ? 0 : 100000)}
-                        onRendered={(x) => setInfo((o) => ({ ...o, [m().id]: x }))}
-                        onLink={p.onLink}
-                      />
-                    </Show>
-                    <Show when={m().attachments.length > 0}>
-                      <div class="mt-4 flex flex-wrap gap-2" aria-label="Attachments">
-                        <For each={m().attachments}>
-                          {(a) => (
-                            <div
-                              class="group flex w-60 items-center gap-2 rounded-xl border border-divider bg-surface-dim px-3 py-2 text-sm cursor-pointer hover:border-primary/50 hover:bg-surface hover:shadow-xs transition-all"
-                              title={`Preview ${a.filename}`}
-                              onClick={() => setPreview({ message: m(), attachment: a })}
-                            >
-                              <Icon name={fileIcon(a)} size={20} class="shrink-0 text-muted group-hover:text-primary transition-colors" />
-                              <div class="min-w-0 flex-1">
-                                <div class="selectable truncate font-medium text-text group-hover:text-primary transition-colors" title={a.filename} dir="auto">{a.filename}</div>
-                                <div class="text-xs text-faint">{formatSize(a.size)}</div>
+                      </Show>
+                    </div>
+                    <div class="pl-14 pb-2">
+                      <Show
+                        when={m().bodyLoaded}
+                        fallback={
+                          <>
+                            <p class="selectable mb-2 text-sm text-muted" dir="auto">{m().snippet}</p>
+                            <Show when={p.error} fallback={<BodySkeleton />}>
+                              <div class="flex items-center gap-3 rounded-xl bg-danger-container px-4 py-3 text-sm text-on-danger-container" role="alert">
+                                <Icon name="error" size={18} />
+                                <span class="flex-1">Couldn't load this message. {p.error}</span>
+                                <button class="rounded-full px-3 py-1 font-medium text-primary hover:bg-hover" onClick={p.onRetry}>
+                                  Retry
+                                </button>
                               </div>
-                              <button
-                                class="no-print grid size-8 place-items-center rounded-full text-muted hover:bg-hover hover:text-text transition-colors"
-                                title="Open in system default app"
-                                aria-label={`Open ${a.filename}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  p.onAttachment(m(), a, true);
-                                }}
+                            </Show>
+                          </>
+                        }
+                      >
+                        <EmailFrame
+                          messageId={m().id}
+                          accountId={p.accountId}
+                          dark={theme.isDark()}
+                          showImages={imagesFor().has(m().id)}
+                          version={version() + (p.emailDark === "smart" ? 0 : 100000)}
+                          onRendered={(x) => setInfo((o) => ({ ...o, [m().id]: x }))}
+                          onLink={p.onLink}
+                        />
+                      </Show>
+                      <Show when={m().attachments.length > 0}>
+                        <div class="mt-4 flex flex-wrap gap-2" aria-label="Attachments">
+                          <For each={m().attachments}>
+                            {(a) => (
+                              <div
+                                class="group flex w-60 items-center gap-2 rounded-xl border border-divider bg-surface-dim px-3 py-2 text-sm cursor-pointer hover:border-primary/50 hover:bg-surface hover:shadow-xs transition-all"
+                                title={`Preview ${a.filename}`}
+                                onClick={() => setPreview({ message: m(), attachment: a })}
                               >
-                                <Icon name="openExternal" size={17} />
-                              </button>
-                              <button
-                                class="no-print grid size-8 place-items-center rounded-full text-muted hover:bg-hover hover:text-text transition-colors"
-                                title="Save to Downloads"
-                                aria-label={`Save ${a.filename}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  p.onAttachment(m(), a, false);
-                                }}
-                              >
-                                <Icon name="download" size={17} />
-                              </button>
-                            </div>
-                          )}
-                        </For>
-                      </div>
-                    </Show>
-                  </div>
+                                <Icon name={fileIcon(a)} size={20} class="shrink-0 text-muted group-hover:text-primary transition-colors" />
+                                <div class="min-w-0 flex-1">
+                                  <div class="selectable truncate font-medium text-text group-hover:text-primary transition-colors" title={a.filename} dir="auto">{a.filename}</div>
+                                  <div class="text-xs text-faint">{formatSize(a.size)}</div>
+                                </div>
+                                <button
+                                  class="no-print grid size-8 place-items-center rounded-full text-muted hover:bg-hover hover:text-text transition-colors"
+                                  title="Open in system default app"
+                                  aria-label={`Open ${a.filename}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    p.onAttachment(m(), a, true);
+                                  }}
+                                >
+                                  <Icon name="openExternal" size={17} />
+                                </button>
+                                <button
+                                  class="no-print grid size-8 place-items-center rounded-full text-muted hover:bg-hover hover:text-text transition-colors"
+                                  title="Save to Downloads"
+                                  aria-label={`Save ${a.filename}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    p.onAttachment(m(), a, false);
+                                  }}
+                                >
+                                  <Icon name="download" size={17} />
+                                </button>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+                    </div>
+                  </Show>
                 </article>
               );
             }}
@@ -537,26 +641,26 @@ export default function Reader(p: Props) {
                 fallback={
                   <div class="flex flex-wrap items-center gap-2">
                     <button
-                      class="flex h-10 flex-1 min-w-[260px] items-center gap-3 rounded-2xl border border-divider bg-surface-container/60 px-4 text-left text-sm text-muted transition-all hover:border-outline/40 hover:bg-surface-container hover:text-text hover:shadow-sm"
+                      class="flex h-10 min-w-[140px] flex-1 items-center gap-2.5 rounded-2xl border border-divider bg-surface-container/60 px-3.5 text-left text-sm text-muted transition-all hover:border-outline/40 hover:bg-surface-container hover:text-text hover:shadow-sm"
                       onClick={() => {
                         setQuickReplyOpen(true);
                         setTimeout(() => replyTextarea?.focus(), 50);
                       }}
                     >
-                      <Icon name="reply" size={16} class="text-muted" />
-                      <span>Reply to {lastMsg()?.fromName || lastMsg()?.fromEmail || "conversation"}…</span>
+                      <Icon name="reply" size={16} class="shrink-0 text-muted" />
+                      <span class="truncate">Reply to {lastMsg()?.fromName || lastMsg()?.fromEmail || "conversation"}…</span>
                     </button>
                     <button
-                      class="flex h-10 items-center gap-2 rounded-full border border-divider px-4 text-xs font-medium text-muted hover:bg-hover hover:text-text transition-colors"
+                      class="flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-divider px-3.5 text-xs font-medium text-muted hover:bg-hover hover:text-text transition-colors"
                       onClick={() => p.onCompose(lastMsg()!, "reply_all")}
-                      title="Reply to all recipients"
+                      title="Reply to all recipients (a)"
                     >
                       <Icon name="replyAll" size={16} /> Reply all
                     </button>
                     <button
-                      class="flex h-10 items-center gap-2 rounded-full border border-divider px-4 text-xs font-medium text-muted hover:bg-hover hover:text-text transition-colors"
+                      class="flex h-10 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-divider px-3.5 text-xs font-medium text-muted hover:bg-hover hover:text-text transition-colors"
                       onClick={() => p.onCompose(lastMsg()!, "forward")}
-                      title="Forward conversation"
+                      title="Forward conversation (f)"
                     >
                       <Icon name="forward" size={16} /> Forward
                     </button>

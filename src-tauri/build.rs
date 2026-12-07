@@ -24,6 +24,11 @@ const COMMANDS: &[&str] = &[
     "set_autostart",
     "load_thread",
     "modify_thread",
+    "modify_threads_batch",
+    "create_label",
+    "compact_cache",
+    "evict_cache",
+    "rebuild_search_index",
     "create_selection",
     "selection_members",
     "mark_selection_read",
@@ -47,8 +52,11 @@ const COMMANDS: &[&str] = &[
     "save_attachment",
     "search_contacts",
     "get_attachment_data",
+    "update_status",
     "update_check",
+    "update_download",
     "update_install",
+    "update_dismiss",
 ];
 
 fn main() {

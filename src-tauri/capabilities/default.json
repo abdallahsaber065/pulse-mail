@@ -29,6 +29,11 @@
     "allow-set-autostart",
     "allow-load-thread",
     "allow-modify-thread",
+    "allow-modify-threads-batch",
+    "allow-create-label",
+    "allow-compact-cache",
+    "allow-evict-cache",
+    "allow-rebuild-search-index",
     "allow-create-selection",
     "allow-selection-members",
     "allow-mark-selection-read",
@@ -52,7 +57,10 @@
     "allow-save-attachment",
     "allow-search-contacts",
     "allow-get-attachment-data",
+    "allow-update-status",
     "allow-update-check",
-    "allow-update-install"
+    "allow-update-download",
+    "allow-update-install",
+    "allow-update-dismiss"
   ]
 }

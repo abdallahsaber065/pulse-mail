@@ -93,15 +93,21 @@ If a Mac (Apple Silicon) or a Linux desktop is available:
 
 ## 8. Self-update (needs two published releases)
 
-Once a newer release than the installed one exists:
+Once a newer signed release than the installed one exists:
 
-- [ ] Settings → About → "Check for updates" finds it (or the 45-second
-      startup check does) and the notification appears.
-- [ ] With "Download updates automatically" on, the download notification
-      follows; "Restart to install" swaps the version (Windows relaunches
-      through the installer; macOS/Linux need a manual relaunch check).
-- [ ] Both toggles off: no check at startup, manual check only reports.
-- [ ] The updater is signature-verified — a tampered artifact must fail.
+- [ ] Settings → System → Updates → "Check for updates" (or the 45 s startup
+      check / 24 h window-open check) discovers it, populates release notes from
+      `latest.json`, and displays the TopBar pill + Update Dialog.
+- [ ] With "Download updates automatically" off: clicking **Download update**
+      streams live byte/percentage progress and transitions to **Restart & install**.
+- [ ] With "Download updates automatically" on: check streams progress directly
+      to **Ready to install**, updates the tray menu to `Restart to update (vX.Y.Z)`,
+      and **Restart & install** cleanly checkpoints SQLite, stops sync, runs the
+      installer/replacement, and relaunches on the new version.
+- [ ] Both toggles off: no automatic checks at startup or window open; manual
+      check only reports availability.
+- [ ] The updater is Ed25519 minisign-verified and HTTPS GitHub-host checked —
+      a tampered artifact must fail with a friendly error.
 
 When everything passes, update STATUS.md (drop the "untested live" tags) and
 PLAN.md (fill the Measured column), and close the corresponding items in the

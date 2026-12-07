@@ -6,14 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Listener, Manager};
+use tauri::{AppHandle, Emitter, Listener, Manager};
 
 pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Pulse Mail", true, None::<&str>)?;
     let sync = MenuItem::with_id(app, "sync", "Check mail now", true, None::<&str>)?;
+    let update_item = MenuItem::with_id(app, "update", "Check for updates", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open, &sync, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &sync, &update_item, &sep, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("Pulse Mail")
@@ -22,6 +23,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => crate::window::show_main(app),
             "sync" => sync_now(app),
+            "update" => open_update_from_tray(app),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -40,16 +42,39 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     }
     builder.build(app)?;
 
-    // Refresh the badge whenever mail changes (debounced), and once at start.
+    // Keep tray update label synced with update state transitions.
+    let update_menu_item = update_item.clone();
+    app.listen("update-state", move |ev| {
+        if let Ok(state) = serde_json::from_str::<serde_json::Value>(ev.payload()) {
+            let phase = state.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+            let ver = state.get("version").and_then(|v| v.as_str()).unwrap_or("");
+            let label = match phase {
+                "ready" if !ver.is_empty() => format!("Restart to update (v{ver})"),
+                "available" if !ver.is_empty() => format!("Update available (v{ver})"),
+                "downloading" => "Downloading update…".into(),
+                _ => "Check for updates".into(),
+            };
+            let _ = update_menu_item.set_text(label);
+        }
+    });
+
+    // Refresh the badge whenever mail or counts change (debounced), and once at start.
     let h = app.clone();
     app.listen("mail-updated", move |_| schedule_badge(&h));
+    let h2 = app.clone();
+    app.listen("counts-updated", move |_| schedule_badge(&h2));
     schedule_badge(app);
     Ok(())
 }
 
+fn open_update_from_tray(app: &AppHandle) {
+    crate::window::show_main(app);
+    let _ = app.emit_to(crate::window::MAIN, "open-update", ());
+}
+
 static BADGE_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// Coalesce bursts of `mail-updated` into one badge refresh 400 ms later.
+/// Coalesce bursts of `mail-updated` / `counts-updated` into one badge refresh 400 ms later.
 pub fn schedule_badge(app: &AppHandle) {
     if BADGE_PENDING.swap(true, Ordering::SeqCst) {
         return;
@@ -58,20 +83,25 @@ pub fn schedule_badge(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         BADGE_PENDING.store(false, Ordering::SeqCst);
-        update_badge(&app);
+        update_badge(&app).await;
     });
 }
 
-fn update_badge(app: &AppHandle) {
+async fn update_badge(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let (counts, accounts) = {
-        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    let read_store = state.read_store.clone();
+    let Ok((counts, accounts)) = tauri::async_runtime::spawn_blocking(move || {
+        let store = read_store.lock().unwrap_or_else(|e| e.into_inner());
         (
             store.inbox_unread().unwrap_or_default(),
             store.accounts().unwrap_or_default(),
         )
+    })
+    .await
+    else {
+        return;
     };
     let total: i64 = counts.iter().map(|(_, n)| n).sum();
     let per: Vec<(String, i64)> = accounts
